@@ -3,7 +3,6 @@ package shadowrequests
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
 	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 const (
@@ -150,10 +150,30 @@ func TestShadowEventKeys(t *testing.T) {
 	}
 }
 
-// A shadow judge's own call sends its generation, duration and token events
-// on $ld:ai-shadow: keys, with the judge config's own track data and run id
-// plus the five shadow fields. B's events and the score carry B's fields and
-// A's run id. The served call's judge is unchanged.
+// judgeRunID returns the run id the judge handler was given for the call
+// that scored response.
+func (s *stub) judgeRunID(t *testing.T, response string) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for _, req := range s.calls {
+		if req.UserInput == response {
+			ids = append(ids, req.Variables[kitbase.VarLD].(aiserver.TrackData).RunID)
+		}
+	}
+	if len(ids) != 1 {
+		t.Fatalf("judge calls on %q: %d, want 1", response, len(ids))
+	}
+	return ids[0]
+}
+
+// Each shadow event carries the configKey and runId of the run it reports.
+// B's run events and its judge's score carry B's configKey and variationKey
+// and A's runId. The judge call's own generation, duration and token events
+// carry the judge config's configKey and variationKey and the judge call's
+// own runId. All of them are on $ld:ai-shadow: keys with the five shadow
+// fields. The served call's judge is unchanged.
 func TestShadowJudgeCallEventsCarryTheShadowFields(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
 		t.Run(map[bool]string{false: "background", true: "RunShadow"}[deferred], func(t *testing.T) {
@@ -168,62 +188,79 @@ func TestShadowJudgeCallEventsCarryTheShadowFields(t *testing.T) {
 			for _, task := range tasks {
 				RunShadow(context.Background(), task, j.handlers())
 			}
-			runID := resp.TrackData.RunID
+			servedRunID := resp.TrackData.RunID
+			shadowJudgeRunID := j.judge.judgeRunID(t, "shadow")
+			servedJudgeRunID := j.judge.judgeRunID(t, "served")
+			if shadowJudgeRunID == "" || shadowJudgeRunID == servedRunID || shadowJudgeRunID == servedJudgeRunID {
+				t.Fatalf("shadow judge call run id %q; served run %q, served judge call %q",
+					shadowJudgeRunID, servedRunID, servedJudgeRunID)
+			}
 			want := map[string]any{"isShadow": true, "primaryVariationKey": "gpt-main",
 				"shadowRequestId": "shadow-1", "ownerKind": "member", "ownerId": "m-1"}
 
-			judgeCall := map[string]bool{}
-			var servedJudgeCall []string
+			// Each bucket is keyed by the run id the event carries, so an
+			// event with the wrong run id lands in no bucket and is reported.
+			var bRun, judgeCall, servedJudgeCall []string
 			f.mu.Lock()
 			tracks := slices.Clone(f.tracks)
 			f.mu.Unlock()
 			for _, e := range tracks {
 				d := e.data
+				shadow := strings.HasPrefix(e.event, bridge.ShadowEventPrefix)
 				switch {
 				case strings.HasPrefix(e.event, sdkEvents):
-				case strings.HasPrefix(e.event, bridge.ShadowEventPrefix) && d["configKey"] == "quality":
-					judgeCall[e.event] = true
-					if d["variationKey"] != "judge-v1" || d["runId"] == runID || d["runId"] == "" {
-						t.Errorf("%s: shadow judge call data %v, want the judge's variation and its own run id", e.event, d)
-					}
-					for k, v := range want {
-						if d[k] != v {
-							t.Errorf("%s: %s = %v, want %v", e.event, k, d[k], v)
-						}
-					}
-				case strings.HasPrefix(e.event, bridge.ShadowEventPrefix):
+					continue
+				case shadow && d["runId"] == servedRunID:
 					// B's run events and the judge's score.
-					if d["configKey"] != "cfg" || d["variationKey"] != "claude-candidate" || d["runId"] != runID {
-						t.Errorf("%s: shadow data %v, want B's fields and A's run id", e.event, d)
+					bRun = append(bRun, e.event)
+					if d["configKey"] != "cfg" || d["variationKey"] != "claude-candidate" {
+						t.Errorf("%s: configKey %v, variationKey %v, want B's (cfg, claude-candidate)", e.event, d["configKey"], d["variationKey"])
 					}
-					if e.event == shadowJudgeMetric && d["judgeConfigKey"] != "quality" {
-						t.Errorf("score data %v", d)
+					if wantJudge := map[bool]any{true: "quality", false: nil}[e.event == shadowJudgeMetric]; d["judgeConfigKey"] != wantJudge {
+						t.Errorf("%s: judgeConfigKey %v, want %v", e.event, d["judgeConfigKey"], wantJudge)
 					}
-					for k, v := range want {
-						if d[k] != v {
-							t.Errorf("%s: %s = %v, want %v", e.event, k, d[k], v)
-						}
+				case shadow && d["runId"] == shadowJudgeRunID:
+					judgeCall = append(judgeCall, e.event)
+					if d["configKey"] != "quality" || d["variationKey"] != "judge-v1" {
+						t.Errorf("%s: configKey %v, variationKey %v, want the judge config's (quality, judge-v1)", e.event, d["configKey"], d["variationKey"])
 					}
-				default:
-					if d["configKey"] == "quality" {
-						servedJudgeCall = append(servedJudgeCall, e.event)
-					}
-					for k := range want {
+				case shadow:
+					t.Errorf("%s: runId %v is neither A's %q nor the shadow judge call's %q: %v", e.event, d["runId"], servedRunID, shadowJudgeRunID, d)
+					continue
+				case d["runId"] == servedJudgeRunID:
+					servedJudgeCall = append(servedJudgeCall, e.event)
+				}
+				for k, v := range want {
+					if !shadow {
 						if _, ok := d[k]; ok {
 							t.Errorf("served event %s carries %s", e.event, k)
 						}
+					} else if d[k] != v {
+						t.Errorf("%s: %s = %v, want %v", e.event, k, d[k], v)
 					}
 				}
 			}
-			wantCall := []string{"$ld:ai-shadow:duration:total", "$ld:ai-shadow:generation:success",
-				"$ld:ai-shadow:tokens:input", "$ld:ai-shadow:tokens:output", "$ld:ai-shadow:tokens:total"}
-			if got := slices.Sorted(maps.Keys(judgeCall)); !slices.Equal(got, wantCall) {
-				t.Errorf("shadow judge call keys %v, want %v", got, wantCall)
+			calls := []string{"duration:total", "generation:success", "tokens:input", "tokens:output", "tokens:total"}
+			keys := func(prefix string, extra ...string) []string {
+				out := slices.Clone(extra)
+				for _, c := range calls {
+					out = append(out, prefix+c)
+				}
+				slices.Sort(out)
+				return out
 			}
-			slices.Sort(servedJudgeCall)
-			if !slices.Equal(servedJudgeCall, []string{"$ld:ai:duration:total", "$ld:ai:generation:success",
-				"$ld:ai:tokens:input", "$ld:ai:tokens:output", "$ld:ai:tokens:total"}) {
-				t.Errorf("served judge call keys %v", servedJudgeCall)
+			for _, b := range []struct {
+				name      string
+				got, want []string
+			}{
+				{"B's run and score", bRun, keys(bridge.ShadowEventPrefix, shadowJudgeMetric)},
+				{"shadow judge call", judgeCall, keys(bridge.ShadowEventPrefix)},
+				{"served judge call", servedJudgeCall, keys("$ld:ai:")},
+			} {
+				slices.Sort(b.got)
+				if !slices.Equal(b.got, b.want) {
+					t.Errorf("%s keys %v, want %v", b.name, b.got, b.want)
+				}
 			}
 		})
 	}
