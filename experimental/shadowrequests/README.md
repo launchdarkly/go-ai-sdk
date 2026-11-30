@@ -14,9 +14,11 @@ same `aiserver.ConfigArgs` plus `ShadowOptions`, and its `Invoke` and `Stream` r
 attached, each sampled shadow runs the same input on its own variation once the served call
 succeeds. Its response is discarded. A shadow sends the same events a plain `Invoke` of that
 variation sends, but on `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, so nothing that reads AI
-events counts shadow traffic unless it reads those keys on purpose. The events carry the served
-call's `runId` and `isShadow: true`, so you can compare the two runs on the same input. A shadow
-never delays or changes the served response, and its failures are only tracked.
+events counts shadow traffic unless it reads those keys on purpose. The shadow's events carry the
+config's `configKey`, the shadow variation's `variationKey`, the served call's `runId` (so you can
+compare the two runs on the same input) and five shadow fields: `isShadow: true`,
+`primaryVariationKey` (the served variation's key), `shadowRequestId`, `ownerKind` and `ownerId`.
+A shadow never delays or changes the served response, and its failures are only tracked.
 
 | Event the served call sends | The same event from a shadow |
 | --- | --- |
@@ -67,7 +69,8 @@ the same way they score the served variation's, with each judge's own sampling r
 events are on the judge's key mapped into `$ld:ai-shadow:` and carry the shadow's track data (its
 `variationKey`, `isShadow` and `shadowRequestId`), so the scores show under the shadow variation
 and never mix into the served variation's results. Each judge's own model call is tracked on
-`$ld:ai-shadow:*` keys too, with the judge config's track data plus the shadow fields. The
+`$ld:ai-shadow:*` keys too, with the judge config's own track data, including its own `runId`,
+plus the five shadow fields. The
 scores are also on `ShadowResult.JudgeResults`, which is nil unless at least one judge scored. The
 shadow's timeout covers only its own handler, a judge that fails or panics is logged and skipped
 without setting `Error` or affecting the other judges, and `SkipJudges` applies only to the served

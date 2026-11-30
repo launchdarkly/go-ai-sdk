@@ -142,8 +142,12 @@ func TestShadowEventKeys(t *testing.T) {
 						t.Errorf("served key %s is under %s", k, bridge.ShadowEventPrefix)
 					}
 				}
-				if deferred && !slices.Contains(usage, "experimental.runShadow") {
-					t.Errorf("usage %v, want experimental.runShadow on %s", usage, usageEvent)
+				wantUsage := []string{"experimental.shadowConfig"}
+				if deferred {
+					wantUsage = append(wantUsage, "experimental.runShadow")
+				}
+				if !slices.Equal(usage, wantUsage) {
+					t.Errorf("usage %v, want exactly %v on %s", usage, wantUsage, usageEvent)
 				}
 			})
 		}
