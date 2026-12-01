@@ -391,3 +391,32 @@ func TestGeminiStreamedUsageMatchesInvoke(t *testing.T) {
 		t.Errorf("invoke usage %v, stream usage %v, want %v", invoked.Choices[0].GenerationInfo, streamed.Choices[0].GenerationInfo, want)
 	}
 }
+
+// A streamed blocked reply has no parts, and its finish reason still comes
+// back with empty content.
+func TestGeminiStreamingWithoutParts(t *testing.T) {
+	_, url := newFake(t, "text/event-stream", "data: "+`{"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}]}`+"\n\n")
+	var chunks int
+	resp, err := newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")},
+		WithStreamingFunc(func(context.Context, []byte) error { chunks++; return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := resp.Choices[0]; c.StopReason != "SAFETY" || c.Content != "" || len(c.Parts) != 0 || chunks != 0 {
+		t.Errorf("choice = %+v, chunks %d", c, chunks)
+	}
+}
+
+// Each text part of a system message is its own instruction part, and an
+// empty one is left out.
+func TestGeminiSystemMessageParts(t *testing.T) {
+	f, url := newFake(t, "application/json", geminiReply(`{"text":"ok"}`, "STOP"))
+	system := MessageContent{Role: ChatMessageTypeSystem, Parts: []ContentPart{TextContent{Text: "one"}, TextContent{Text: ""}, TextContent{Text: "two"}}}
+	if _, err := newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{system, textParts(ChatMessageTypeHuman, "hi")}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"parts": []any{map[string]any{"text": "one"}, map[string]any{"text": "two"}}}
+	if got, _ := f.bodies[0]["systemInstruction"].(map[string]any); !reflect.DeepEqual(got["parts"], want["parts"]) {
+		t.Errorf("systemInstruction = %v, want %v", got, want)
+	}
+}

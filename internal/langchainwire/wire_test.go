@@ -61,6 +61,8 @@ func TestFinishReason(t *testing.T) {
 	for raw, want := range map[string]string{
 		"STOP": "stop", "end_turn": "stop", "stop": "stop", "MAX_TOKENS": "length", "length": "length",
 		"tool_use": "tool_calls", "tool_calls": "tool_calls", "SAFETY": "content_filter", "pause_turn": "pause_turn",
+		"RECITATION": "content_filter", "BLOCKLIST": "content_filter", "PROHIBITED_CONTENT": "content_filter", "SPII": "content_filter",
+		"IMAGE_SAFETY": "content_filter",
 	} {
 		resp := &llms.ContentResponse{Choices: []*llms.ContentChoice{{StopReason: raw}}}
 		if got := FinishReason(resp); got != want {

@@ -72,7 +72,7 @@ type Options struct {
 	Model llms.Model
 	// ModelFactory is called per request when Model is nil. When both are nil
 	// the handler builds a built-in llms model from config.provider.name:
-	// "anthropic", "bedrock", or OpenAI for anything else.
+	// "anthropic", "bedrock", "gemini", or OpenAI for anything else.
 	ModelFactory ModelFactory
 	// CaptureContent gates prompt, completion, tool and judge-explanation
 	// content on spans. CaptureDefault follows aiserver.Configure, else on.

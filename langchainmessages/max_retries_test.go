@@ -105,7 +105,7 @@ func TestMaxRetriesReachesTheModel(t *testing.T) {
 		t.Run(route, func(t *testing.T) {
 			n := 7
 			if route == "Bedrock" || route == "Gemini" {
-				n = 1
+				n = 2
 			}
 			f := failingEnv(t)
 			callOnce(mustHandler(t, Options{MaxRetries: retries(n)}), providerCfg(route, nil), false)
