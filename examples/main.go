@@ -28,6 +28,7 @@ var scenarios = map[string]scenario{
 	"native-graph":           nativeGraph,
 	"native-graph-langchain": nativeGraphLangChain,
 	"judge":                  judge,
+	"evaluations":            evaluationsRun,
 }
 
 func usage() {
