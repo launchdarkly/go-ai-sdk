@@ -121,7 +121,7 @@ func DefaultModel(_ context.Context, cfg aiserver.AiConfig, schema map[string]an
 		m, err = llms.NewBedrock(o)
 	case "gemini":
 		// genai retries only when RetryOptions is set; empty options keep its
-		// default attempts, so an unset count still retries (§1.1a).
+		// default attempts, so an unset count still retries a failed request.
 		o := llms.GeminiOptions{Model: cfg.Model.Name, JSONSchema: schema}
 		o.HTTPOptions.RetryOptions = &genai.HTTPRetryOptions{}
 		if maxRetries != nil {

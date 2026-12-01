@@ -139,7 +139,7 @@ func TestNoSecondStructuredOutputSchema(t *testing.T) {
 	}
 }
 
-// The Gemini parameter table (TESTING.md §1.12): max_output_tokens wins over
+// Gemini parameters: max_output_tokens wins over
 // max_tokens, stop_sequences over stop, thinking_level is sent upper case and
 // wins over thinking_budget, and a value outside a key's allowed set is
 // dropped. Invoke and stream send the same generationConfig.
