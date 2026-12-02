@@ -159,6 +159,12 @@ func setLDSpanAttributes(span trace.Span, td TrackData, userCtx ldcontext.Contex
 	if td.GraphKey != "" {
 		attrs = append(attrs, attribute.String("launchdarkly.graph.key", td.GraphKey))
 	}
+	// The same value as the event's feature_flag.set.id, written even when the
+	// event is left off, as on a shadow's root, so Monitoring can still scope
+	// the trace to an environment.
+	if td.EnvironmentID != "" {
+		attrs = append(attrs, attribute.String("launchdarkly.environment.id", td.EnvironmentID))
+	}
 	eventAttrs := []attribute.KeyValue{
 		attribute.String("feature_flag.key", td.ConfigKey),
 		attribute.String("feature_flag.provider.name", "LaunchDarkly"),
