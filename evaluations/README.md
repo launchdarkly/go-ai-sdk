@@ -72,14 +72,15 @@ if !res.Passed { os.Exit(1) }
 
 | Argument | Meaning |
 | --- | --- |
-| `Key` | Stable offline-evaluation key: `^[a-z0-9][a-z0-9._-]*$`, at most 128 characters, checked before any network I/O. `Run` GETs `…/offline-evaluations/{key}`, POSTs (`key` and `name`) when the evaluation is missing, or PATCHes a full config snapshot when it exists, then creates a new run. PATCH omits `name`. The result `URL` stays the run link. Requires the offline-evaluations API. |
+| `Key` | Stable offline-evaluation key: `^[a-z0-9][a-z0-9._-]*$`, at most 128 characters, checked before any network I/O. `Run` GETs `…/offline-evaluations/{key}`, POSTs (`key` and `name`) when the evaluation is missing, or PATCHes a full config snapshot when it exists, then creates a new run. PATCH omits `name`. The PATCH, like the row-upload and cancel POSTs, is retried on 429, 5xx and transport failures, up to `MaxAttempts` attempts; the create POST is retried on 429 only. The result `URL` stays the run link. Requires the offline-evaluations API and go-ai-sdk 1.1.0 or later. |
 | `Dataset` | `DatasetKey("...")` for a hosted dataset, or `InlineRows{...}` (`map[string]any` values with `input`, `expectedOutput`, `variables`, `metadata`, optional `rowIdx`; a `DatasetRow` is rejected). |
 | `Handler` / `Handlers` | Exactly one. Each config (generation and every judge) picks its handler by provider and mode; an exact provider beats `*`; there is no mode fallback. |
 | `Generation` / `AIConfig` | Exactly one. `AIConfig: &AIConfigRef{Key, Variation}` reads the latest variation version; `Overrides` replace single fields. |
 | `Tools` | One list of `EvalTool`. Define a tool in code with a literal (`EvalTool{Key, Implementation, Schema, Description}`; `Schema` is required, `{}` is valid). Use a library tool with `evals.Tools().Get(ctx, key, impl)`, which reads it and pins its version before `Run`; `Run` itself issues no tool request. Every key is non-blank and lowercase, may appear once, and must differ from every other under Unicode case folding (`straße` and `strasse` collide). A library tool must come from this module's project, and its `Key`, `Schema` and `Description` must stay as `Get` returned them (an edited copy fails `Run`; define an inline tool instead). With `AIConfig`, nil `Tools` fails when the variation lists tools, and `[]EvalTool{}` runs with no tools. |
 | `Criteria` | `*Judge` (`NewJudge`) and `*Scorer` (`NewScorer`). With `AIConfig`, nil uses the variation's judges and `[]Criterion{}` runs none. |
 | `Concurrency` | In-flight handler, judge and scorer calls (default 10). |
-| `PollInterval` / `PollTimeout` | Summary polling (default 2s / 3m). Large datasets need a longer timeout. |
+| `PollInterval` / `PollTimeout` | Summary polling (default 2s / 3m; 0 means the default). Large datasets need a longer timeout. |
+| `PollIntervalExact` / `PollTimeoutExact` | Optional `*time.Duration` overrides used as given, so `new(time.Duration(0))` is a real zero (no wait between polls; one poll before the deadline). When set, they replace `PollInterval` / `PollTimeout`. A negative value in any of the four fields is rejected, even when the other field of the pair is set. |
 
 The SDK never computes a verdict: it reports scores, and LaunchDarkly rules on them against the
 thresholds pinned on the evaluation. Once the run's rows are all accounted for and the summary
