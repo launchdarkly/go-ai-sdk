@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.1.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.0.0...v1.1.0) (2026-12-03)
+
+
+### Features
+
+* **evaluations:** reconcile offline evaluations by key ([#74](https://github.com/launchdarkly/go-ai-sdk/issues/74)) ([eadad57](https://github.com/launchdarkly/go-ai-sdk/commit/eadad57b9759ff8d5a43f2057afd75da9ff5f2c9))
+
+
+### Experimental
+
+* **shadow-requests:** run judges on shadow responses ([#82](https://github.com/launchdarkly/go-ai-sdk/issues/82)) ([089ae1b](https://github.com/launchdarkly/go-ai-sdk/commit/089ae1bf1bec96acc32b544542dd3aeca0dc6f1e))
+* **shadow-requests:** send shadow events under $ld:ai-shadow:* keys ([#109](https://github.com/launchdarkly/go-ai-sdk/issues/109)) ([4228ad9](https://github.com/launchdarkly/go-ai-sdk/commit/4228ad9966c54880ba196a584333a7ec2a95329e))
+
+
+### Bug Fixes
+
+* **aiserver:** label a failed tool span error.type tool_error ([#112](https://github.com/launchdarkly/go-ai-sdk/issues/112)) ([99a0f0b](https://github.com/launchdarkly/go-ai-sdk/commit/99a0f0b1aa7780eb63d137aaac4301bcb78c491d))
+* **evaluations:** follow the judge verdict and poll setting rules ([#90](https://github.com/launchdarkly/go-ai-sdk/issues/90)) ([6156188](https://github.com/launchdarkly/go-ai-sdk/commit/61561883afb16a3199b4e7ca58e49eb44121c6b6))
+* **evaluations:** retry the reconcile PATCH on transient failures ([#88](https://github.com/launchdarkly/go-ai-sdk/issues/88)) ([3a53260](https://github.com/launchdarkly/go-ai-sdk/commit/3a532604e3c75c681399d0fe9df33e55fdcf519e))
+* **langchainagents:** skip NativeTool in ToLangGraph nodes with one warning ([#89](https://github.com/launchdarkly/go-ai-sdk/issues/89)) ([00eacc4](https://github.com/launchdarkly/go-ai-sdk/commit/00eacc419fa317d959a7630bb26894fc0d3446cb))
+* **skills:** align the FDv2 store's redirects, loopback http, endpoint env vars and revocation count ([#91](https://github.com/launchdarkly/go-ai-sdk/issues/91)) ([3c79db2](https://github.com/launchdarkly/go-ai-sdk/commit/3c79db2125532f1ba3da27b3f7be823cb445a609))
+* **telemetry:** encode tool payloads as raw UTF-8 JSON and skip nil ([#111](https://github.com/launchdarkly/go-ai-sdk/issues/111)) ([657c8da](https://github.com/launchdarkly/go-ai-sdk/commit/657c8da7345bc90d56c6cbebe548cd1a441b3de7))
+
 ## [1.0.0](https://github.com/launchdarkly/go-ai-sdk/compare/v0.1.0...v1.0.0) (2026-11-13)
 
 
