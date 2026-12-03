@@ -22,7 +22,7 @@ var surface = []string{
 	"ErrInvalidConfig", "ErrInvalidResponse", "ErrJudgeResolution", "ErrMissingCredential", "ErrNoClient",
 	"ErrNotFound", "ErrPollTimeout", "ErrTransport", "ErrUploadFailed", "EvalRunResult", "EvalTool",
 	"EvaluationsModule", "GenerationConfig", "GenerationMode", "GenerationModeAgent", "GenerationModeCompletion",
-	"GenerationOverrides", "HigherIsBetter", "InitEvaluations", "InitEvaluationsOptions", "InlineRows", "Judge",
+	"GenerationOverrides", "GitHubOptions", "HigherIsBetter", "InitEvaluations", "InitEvaluationsOptions", "InlineRows", "Judge",
 	"JudgeOptions", "LowerIsBetter", "NewJudge", "NewScorer", "RunOptions", "RunSummary", "Scorer", "ScorerFunc",
 	"ScorerOptions", "SuccessDirection", "ToolSource", "ToolSourceInline", "ToolSourceLibrary", "ToolsClient",
 	"EvalVerdict", "EvalVerdictFail", "EvalVerdictPass",
