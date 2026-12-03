@@ -1131,6 +1131,64 @@ func TestShadowRootSpanHasNoFeatureFlagEvent(t *testing.T) {
 	}
 }
 
+func TestShadowRootSpanKeepsTheEnvironmentID(t *testing.T) {
+	t.Setenv("LD_ENVIRONMENT_ID", "env-123")
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, mustShadow(t, p.handlers(), ShadowOptions{}))
+	spans := rec.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("spans %d", len(spans))
+	}
+	attrs := rootAttrs(rec)
+	for i, name := range []string{"served", "shadow"} {
+		if got := attrs[i]["launchdarkly.environment.id"].AsString(); got != "env-123" {
+			t.Errorf("%s root launchdarkly.environment.id = %q", name, got)
+		}
+	}
+	var setID string
+	for _, e := range spans[0].Events() {
+		if e.Name == "feature_flag" {
+			for _, a := range e.Attributes {
+				if a.Key == "feature_flag.set.id" {
+					setID = a.Value.AsString()
+				}
+			}
+		}
+	}
+	if setID != "env-123" {
+		t.Errorf("served feature_flag.set.id = %q, want the span attribute's value", setID)
+	}
+	for _, e := range spans[1].Events() {
+		if e.Name == "feature_flag" {
+			t.Errorf("shadow root has a feature_flag event %v", e)
+		}
+	}
+}
+
+func TestUnknownEnvironmentIDIsOmittedOnBothRoots(t *testing.T) {
+	t.Setenv("LD_ENVIRONMENT_ID", "")
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, mustShadow(t, p.handlers(), ShadowOptions{}))
+	for i, s := range rec.Ended() {
+		if _, ok := rootAttrs(rec)[i]["launchdarkly.environment.id"]; ok {
+			t.Errorf("root %d has launchdarkly.environment.id", i)
+		}
+		for _, e := range s.Events() {
+			for _, a := range e.Attributes {
+				if a.Key == "feature_flag.set.id" {
+					t.Errorf("root %d event %s has feature_flag.set.id", i, e.Name)
+				}
+			}
+		}
+	}
+}
+
 func TestNegativeTimeoutErrorSaysNotNegative(t *testing.T) {
 	_, err := ShadowConfig(aiserver.ConfigArgs{Key: "cfg"}, ShadowOptions{Timeout: -time.Second})
 	if err == nil || err.Error() != "ShadowOptions.Timeout must not be negative" {

@@ -524,6 +524,7 @@ func TestGraphHandoffFailure(t *testing.T) {
 }
 
 func TestGraphStream(t *testing.T) {
+	t.Setenv("LD_ENVIRONMENT_ID", "env-1")
 	f := withFake(t, twoNode(nil))
 	exp := withSpans(t)
 	rh := &recordingHandler{stream: true}
@@ -568,6 +569,10 @@ func TestGraphStream(t *testing.T) {
 			out, _ := a["gen_ai.usage.output_tokens"].(int64)
 			if a["launchdarkly.graph.path"] != "root-node->leaf-node" || in+out != 4 {
 				t.Errorf("graph span path/usage = %v, %d+%d", a["launchdarkly.graph.path"], in, out)
+			}
+			// The graph root carries the environment ID, as every root does.
+			if a["launchdarkly.environment.id"] != "env-1" {
+				t.Errorf("graph span launchdarkly.environment.id = %v", a["launchdarkly.environment.id"])
 			}
 		}
 	}

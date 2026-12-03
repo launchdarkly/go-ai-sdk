@@ -559,7 +559,8 @@ func TestHeldUsageIsDedupedAndDroppedOnShutdown(t *testing.T) {
 
 // The feature_flag event names its provider and, when LD_ENVIRONMENT_ID is
 // set, the environment (feature_flag.set.id), which also rides on every
-// event payload as environmentId. A span without `__ld` still gets the
+// event payload as environmentId and on the root span as
+// launchdarkly.environment.id, with or without the event. A span without `__ld` still gets the
 // dashboard's operation-type filter.
 func TestFeatureFlagEventAndEnvironmentID(t *testing.T) {
 	exp := withSpans(t)
@@ -571,6 +572,13 @@ func TestFeatureFlagEventAndEnvironmentID(t *testing.T) {
 					out[string(a.Key)] = a.Value.AsString()
 				}
 			}
+		}
+		return out
+	}
+	spanAttrs := func() map[string]string {
+		out := map[string]string{}
+		for _, a := range exp.GetSpans()[0].Attributes {
+			out[string(a.Key)] = a.Value.AsString()
 		}
 		return out
 	}
@@ -591,6 +599,9 @@ func TestFeatureFlagEventAndEnvironmentID(t *testing.T) {
 	} else if _, has := ev["feature_flag.set.id"]; has {
 		t.Error("set.id written without an environment id")
 	}
+	if _, has := spanAttrs()["launchdarkly.environment.id"]; has {
+		t.Error("launchdarkly.environment.id written without an environment id")
+	}
 
 	t.Setenv("LD_ENVIRONMENT_ID", "env-1")
 	f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
@@ -607,5 +618,30 @@ func TestFeatureFlagEventAndEnvironmentID(t *testing.T) {
 	span.End()
 	if ev := ffEvent(); ev["feature_flag.set.id"] != "env-1" {
 		t.Errorf("feature_flag event = %v", ev)
+	}
+	if got := spanAttrs()["launchdarkly.environment.id"]; got != "env-1" {
+		t.Errorf("launchdarkly.environment.id = %q, want the feature_flag.set.id value", got)
+	}
+
+	// A root without the event, as a shadow's, keeps the span attribute.
+	exp.Reset()
+	_, span = otel.Tracer("t").Start(bg, "no-event")
+	setLDSpanAttributesFromVars(span, map[string]any{
+		kitbase.VarLD:    TrackData{ConfigKey: "k", EnvironmentID: "env-1"},
+		varLDNoFlagEvent: noFlagEvent{},
+	})
+	span.End()
+	if got := spanAttrs()["launchdarkly.environment.id"]; got != "env-1" || len(exp.GetSpans()[0].Events) != 0 {
+		t.Errorf("no-event root: environment id %q, events %v", got, exp.GetSpans()[0].Events)
+	}
+	exp.Reset()
+	_, span = otel.Tracer("t").Start(bg, "no-event-no-env")
+	setLDSpanAttributesFromVars(span, map[string]any{
+		kitbase.VarLD:    TrackData{ConfigKey: "k"},
+		varLDNoFlagEvent: noFlagEvent{},
+	})
+	span.End()
+	if _, has := spanAttrs()["launchdarkly.environment.id"]; has {
+		t.Error("launchdarkly.environment.id written on a no-event root without an environment id")
 	}
 }
