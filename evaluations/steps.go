@@ -491,6 +491,19 @@ func (r *runState) createRun(ctx context.Context) error {
 	if !r.inline {
 		body["datasetId"] = r.datasetID
 	}
+	github := resolveGitHub(r.args.GitHub, func() githubContext { return detectGitHub(r.m.getenv, r.m.readFile) })
+	if !github.isZero() {
+		body["source"] = "github"
+		if github.repository != "" {
+			body["repository"] = github.repository
+		}
+		if github.commitSHA != "" {
+			body["commitSha"] = github.commitSHA
+		}
+		if github.pullRequestNumber != 0 {
+			body["pullRequestNumber"] = github.pullRequestNumber
+		}
+	}
 	raw, err := r.m.api.post(ctx, r.runsPath(), body, false)
 	if err != nil {
 		return err
