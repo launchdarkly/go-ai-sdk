@@ -120,15 +120,7 @@ func DefaultModel(_ context.Context, cfg aiserver.AiConfig, schema map[string]an
 		}
 		m, err = llms.NewBedrock(o)
 	case "gemini":
-		// genai retries only when RetryOptions is set; empty options keep its
-		// default attempts, so an unset count still retries a failed request.
-		o := llms.GeminiOptions{Model: cfg.Model.Name, JSONSchema: schema}
-		o.HTTPOptions.RetryOptions = &genai.HTTPRetryOptions{}
-		if maxRetries != nil {
-			attempts := int32(*maxRetries + 1)
-			o.HTTPOptions.RetryOptions.Attempts = &attempts
-		}
-		m, err = llms.NewGemini(o)
+		m, err = llms.NewGemini(geminiOptions(cfg, schema, maxRetries))
 	default:
 		o := llms.OpenAIOptions{Model: cfg.Model.Name, JSONSchema: schema}
 		if maxRetries != nil {
@@ -140,6 +132,19 @@ func DefaultModel(_ context.Context, cfg aiserver.AiConfig, schema map[string]an
 		return nil, fmt.Errorf("langchain: build %s model: %w", ProviderName(cfg), err)
 	}
 	return m, nil
+}
+
+// geminiOptions builds the Gemini model options. genai retries only when
+// RetryOptions is set, so they are always set: with no count, Attempts stays
+// nil and genai's default attempts apply, and a count n makes n+1 attempts.
+func geminiOptions(cfg aiserver.AiConfig, schema map[string]any, maxRetries *int) llms.GeminiOptions {
+	o := llms.GeminiOptions{Model: cfg.Model.Name, JSONSchema: schema}
+	o.HTTPOptions.RetryOptions = &genai.HTTPRetryOptions{}
+	if maxRetries != nil {
+		attempts := int32(*maxRetries + 1)
+		o.HTTPOptions.RetryOptions.Attempts = &attempts
+	}
+	return o
 }
 
 // ToParts maps one message's content to llms parts.

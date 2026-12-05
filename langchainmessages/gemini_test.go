@@ -122,8 +122,8 @@ func TestGeminiEmptyModelName(t *testing.T) {
 		if _, err := run(t, must(newHandler(Options{})), aiserver.HandlerRequest{Config: geminiCfg(""), UserInput: "q"}, p.stream); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := g.requests(); len(got) != 1 || !strings.Contains(got[0], "/models/"+llms.DefaultGeminiModel+":") {
-			t.Errorf("%s: path = %v, want model %s", p.name, got, llms.DefaultGeminiModel)
+		if got, _ := g.requests(); len(got) != 1 || !strings.Contains(got[0], "/models/gemini-2.5-flash:") {
+			t.Errorf("%s: path = %v, want model gemini-2.5-flash", p.name, got)
 		}
 	}
 }
@@ -181,6 +181,42 @@ func TestGeminiNearMissProvidersFallBackToOpenAI(t *testing.T) {
 		m, err := langchainwire.DefaultModel(bg, c, nil, nil)
 		if _, ok := m.(*llms.OpenAI); err != nil || !ok {
 			t.Errorf("provider %q: %T %v, want *llms.OpenAI", name, m, err)
+		}
+	}
+}
+
+// Thinking tokens count as output on the chat span, on invoke and on a stream
+// whose usage arrives as running totals across chunks.
+func TestGeminiThinkingUsageOnTheChatSpan(t *testing.T) {
+	final := `{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"thoughtsTokenCount":3}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: "+final+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, strings.Replace(final, `"lo"`, `"Hello"`, 1))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+	t.Setenv("GOOGLE_API_KEY", "test")
+	for _, p := range paths {
+		exp := withTracer(t)
+		out, err := run(t, must(newHandler(Options{})), aiserver.HandlerRequest{Config: geminiCfg("gemini-x"), UserInput: "q"}, p.stream)
+		if err != nil || out != "Hello" {
+			t.Fatalf("%s: output %q, err %v", p.name, out, err)
+		}
+		chat := spansByName(exp)["chat gemini-x"]
+		if len(chat) != 1 {
+			t.Fatalf("%s: chat spans = %d", p.name, len(chat))
+		}
+		a := spanAttrs(chat[0])
+		if a["gen_ai.usage.input_tokens"] != "10" || a["gen_ai.usage.output_tokens"] != "8" || a["gen_ai.usage.total_tokens"] != "18" {
+			t.Errorf("%s: chat span usage = in %s, out %s, total %s; want 10, 8, 18", p.name,
+				a["gen_ai.usage.input_tokens"], a["gen_ai.usage.output_tokens"], a["gen_ai.usage.total_tokens"])
 		}
 	}
 }

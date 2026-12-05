@@ -114,6 +114,14 @@ func TestMaxRetriesReachesTheModel(t *testing.T) {
 	}
 }
 
+// Gemini streams through a different genai call, so the count is checked on
+// the stream path too.
+func TestMaxRetriesReachesTheGeminiStream(t *testing.T) {
+	f := failingEnv(t)
+	callOnce(mustHandler(t, Options{MaxRetries: retries(2)}), providerCfg("Gemini", nil), true)
+	wantRequests(t, f, 3)
+}
+
 // Unset, the option is not passed, so each library's own default applies:
 // openai-go and anthropic-sdk-go retry twice (3 requests) and the AWS SDK makes
 // 3 attempts in all. Gemini is TestMaxRetriesUnsetStillRetriesOnGemini.
@@ -142,17 +150,43 @@ func TestMaxRetriesUnsetStillRetriesOnGemini(t *testing.T) {
 			_, _ = io.WriteString(w, `{"error":{"code":500,"message":"down"}}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+		reply := `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			reply = "data: " + reply + "\n\n"
+		}
+		_, _ = io.WriteString(w, reply)
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
-	resp, err := mustHandler(t, Options{}).Invoke(bg, aiserver.HandlerRequest{Config: providerCfg("Gemini", nil), UserInput: "q"})
-	if err != nil {
-		t.Fatal(err)
+	for _, stream := range []bool{false, true} {
+		n.Store(0)
+		out, err := runOnce(mustHandler(t, Options{}), providerCfg("Gemini", nil), stream)
+		if err != nil {
+			t.Fatalf("stream=%v: %v", stream, err)
+		}
+		if got := n.Load(); got != 2 || out != "ok" {
+			t.Errorf("stream=%v: requests = %d, output %q; want 2 and ok", stream, got, out)
+		}
 	}
-	if got := n.Load(); got != 2 || resp.Output != "ok" {
-		t.Errorf("requests = %d, output %q; want 2 and ok", got, resp.Output)
+}
+
+// runOnce runs one turn through Invoke or Stream and returns its text.
+func runOnce(h *aiserver.ProviderHandler, c aiserver.AiConfig, stream bool) (string, error) {
+	req := aiserver.HandlerRequest{Config: c, UserInput: "q"}
+	if !stream {
+		resp, err := h.Invoke(bg, req)
+		out, _ := resp.Output.(string)
+		return out, err
 	}
+	var b strings.Builder
+	for ev, err := range h.Stream(bg, req) {
+		if err != nil {
+			return b.String(), err
+		}
+		b.WriteString(ev.Text)
+	}
+	return b.String(), nil
 }
 
 // 0 means exactly one attempt on every route. On Bedrock it must not reach the

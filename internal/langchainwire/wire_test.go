@@ -70,3 +70,20 @@ func TestFinishReason(t *testing.T) {
 		}
 	}
 }
+
+// The Gemini route always sets retry options, because genai retries only when
+// they are set. With no count, Attempts stays nil so genai's own default
+// applies; a count n makes n+1 attempts.
+func TestGeminiOptionsRetry(t *testing.T) {
+	cfg := aiserver.AiConfig{}
+	cfg.Model.Name = "gemini-x"
+	unset := geminiOptions(cfg, nil, nil).HTTPOptions.RetryOptions
+	if unset == nil || unset.Attempts != nil {
+		t.Errorf("unset: RetryOptions = %+v, want empty options with nil Attempts", unset)
+	}
+	n := 2
+	set := geminiOptions(cfg, nil, &n).HTTPOptions.RetryOptions
+	if set == nil || set.Attempts == nil || *set.Attempts != 3 {
+		t.Errorf("MaxRetries 2: RetryOptions = %+v, want 3 attempts", set)
+	}
+}

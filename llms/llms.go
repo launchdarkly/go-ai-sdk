@@ -179,12 +179,22 @@ func WithPresencePenalty(p float64) CallOption {
 }
 func WithStopWords(words []string) CallOption { return func(o *CallOptions) { o.StopWords = words } }
 func WithJSONMode() CallOption                { return func(o *CallOptions) { o.JSONMode = true } }
+
+// WithThinkingBudget sets the thinking token budget. The Gemini model sends it
+// as thinkingConfig.thinkingBudget unless a thinking level is also set.
 func WithThinkingBudget(n int) CallOption {
 	return func(o *CallOptions) { o.ThinkingBudget = &n }
 }
+
+// WithThinkingLevel sets the thinking level, such as LOW or HIGH. The Gemini
+// model sends it upper-cased as thinkingConfig.thinkingLevel, in place of a
+// thinking budget.
 func WithThinkingLevel(level string) CallOption {
 	return func(o *CallOptions) { o.ThinkingLevel = level }
 }
+
+// WithMediaResolution sets the media resolution the Gemini model sends as
+// generationConfig.mediaResolution.
 func WithMediaResolution(r string) CallOption {
 	return func(o *CallOptions) { o.MediaResolution = r }
 }
