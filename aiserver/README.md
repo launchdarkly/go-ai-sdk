@@ -128,7 +128,7 @@ empty; a blank value counts as unset.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | OTLP/HTTP trace endpoint (`InitOptions.OTLPEndpoint`; `/v1/traces` is appended); default `https://otel.observability.app.launchdarkly.com` |
 | `LD_SERVICE_NAME` | no | `service.name` resource attribute (`InitOptions.ServiceName`); default `go-sdk` |
 | `LD_ENVIRONMENT` | no | `deployment.environment` resource attribute (`InitOptions.Environment`); omitted when unset |
-| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID, sent as `environmentId` on every `$ld:ai:*` event and as `feature_flag.set.id` on handler spans for AI Config Monitoring; omitted when unset (the Go server SDK does not expose it) |
+| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID, sent as `environmentId` on every `$ld:ai:*` event, as `feature_flag.set.id` on the root span's `feature_flag` event, and as `launchdarkly.environment.id` on the root span itself, shadow roots included for AI Config Monitoring; omitted when unset (the Go server SDK does not expose it) |
 
 `InitOptions` fields: `SDKKey`, `BaseURI`, `StreamURI`, `EventsURI` (non-production
 LaunchDarkly endpoints), `OTLPEndpoint`, `ServiceName`, `Environment`, `WaitFor`

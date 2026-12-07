@@ -132,7 +132,7 @@ unset.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | OTLP/HTTP trace endpoint (`/v1/traces` is appended); default `https://otel.observability.app.launchdarkly.com` |
 | `LD_SERVICE_NAME` | no | `service.name` resource attribute; default `go-sdk` |
 | `LD_ENVIRONMENT` | no | `deployment.environment` resource attribute; omitted when unset |
-| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID for AI Config Monitoring trace correlation (`environmentId` / `feature_flag.set.id`); omitted when unset |
+| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID for AI Config Monitoring trace correlation (`environmentId`, `feature_flag.set.id` and `launchdarkly.environment.id`); omitted when unset |
 | `LD_PROJECT_KEY` | only for Evaluations from Code | LaunchDarkly project key ([evaluations](evaluations/README.md)) |
 | `LD_API_TOKEN` | only for Evaluations from Code | LaunchDarkly API access token ([evaluations](evaluations/README.md)) |
 | `LD_API_BASE_URI` | no | Evaluations management API host; default `https://app.launchdarkly.com`; never taken from `LD_BASE_URI` ([evaluations](evaluations/README.md)) |
