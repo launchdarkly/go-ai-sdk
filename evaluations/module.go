@@ -80,6 +80,9 @@ type EvaluationsModule struct {
 	sdkKey     string
 	logger     *slog.Logger
 	flushBound int
+	// getenv and readFile are the GitHub Actions detection seams.
+	getenv   func(string) string
+	readFile func(string) ([]byte, error)
 }
 
 func env(name string) string { return strings.TrimSpace(os.Getenv(name)) }
@@ -127,7 +130,8 @@ func InitEvaluations(opts InitEvaluationsOptions) (*EvaluationsModule, error) {
 		logger = bridge.Logger()
 	}
 	return &EvaluationsModule{api: newAPIClient(host(opts.APIBaseURI, "LD_API_BASE_URI"), token, opts.HTTPClient, opts.RequestTimeout, opts.MaxAttempts),
-		projectKey: project, uiBase: host(opts.UIBaseURI, "LD_UI_BASE_URI"), sdkKey: sdkKey, logger: logger, flushBound: defaultFlushBound}, nil
+		projectKey: project, uiBase: host(opts.UIBaseURI, "LD_UI_BASE_URI"), sdkKey: sdkKey, logger: logger, flushBound: defaultFlushBound,
+		getenv: os.Getenv, readFile: os.ReadFile}, nil
 }
 
 // SDKKey is the key the module initializes a client with; "" when it relies
