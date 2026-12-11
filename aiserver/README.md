@@ -136,7 +136,7 @@ LaunchDarkly endpoints), `OTLPEndpoint`, `ServiceName`, `Environment`, `WaitFor`
 
 Initialization paths:
 
-- **Lazy** — the first `Config(...)` or `Graph(...)` call, `ResolveGraph` or
+- **Lazy** — the first `Config(...)` or `Graph(...)` call, `ResolveGraph`, `ResolvePrompt` or
   `InspectConfig` calls `InitClient` with an empty `InitOptions`, so every
   setting comes from the environment variables above.
 - **Explicit** — `InitClient(ctx, opts)` to pass options or fail fast at startup.
@@ -202,6 +202,7 @@ if errors.Is(err, aiserver.ErrConfigDisabled) {
 | `Graph(key, GraphOptions) *AgentGraph` | Model-driven multi-agent router; `.Invoke` / `.Stream` |
 | `ResolveGraph(ctx, key, ldctx, GraphOptions) (*GraphDefinition, error)` | Topology + node configs for native runners. A turned-off graph or node is `Enabled == false` and a nil error |
 | `InspectConfig(ctx, key, ldctx) (InspectResult, error)` | Read a variation without invoking a model. A turned-off variation is `Enabled == false` and a nil error |
+| `ResolvePrompt(ctx, ResolvePromptArgs) (*ResolvedPrompt, error)` | Resolve a prompt kept in code against its AI Config; `.Track(ctx, input, call)` records your own provider call as one run. See [Code-defined prompts](#code-defined-prompts) |
 | `CreateHandler(ProvidesFor, invoke, stream, ContentCapture) *ProviderHandler` | Build a custom handler |
 | `Configure(SDKOptions) error` | Set the process-wide content-capture default |
 | `RunJudge` | Run a deferred judge task (`ProviderResponse.JudgeTasks`) on your own goroutine |
@@ -222,6 +223,94 @@ turned off) is skipped and logged, so it never fails a call whose answer is
 already produced; a judge's provider failure is returned. A judge always
 returns `{score, reasoning}`, so a judge config's own `outputFormat` is
 dropped with a warning.
+
+## Code-defined prompts
+
+To get runtime control over a prompt you keep in code, pass it through
+`ResolvePrompt` (one call); without that call, a prompt synced with
+`ldcli sync` gets offline evaluations and visibility only. The code's prompt
+is the default and LaunchDarkly decides per request, like a feature flag's
+in-code default. You make the provider call yourself, inside `Track`.
+
+```go
+rp, err := aiserver.ResolvePrompt(ctx, aiserver.ResolvePromptArgs{
+	Key:             "support-bot",
+	Context:         user,
+	LinkedVariation: "code", // the variation `ldcli sync prompts link` linked this code to
+	Prompt:          aiserver.Prompt{Text: supportPrompt},
+	Model:           "gpt-4o",
+	Provider:        "OpenAI",
+	Parameters:      map[string]any{"temperature": 0.2},
+	Handlers:        []*aiserver.ProviderHandler{judgeHandler}, // optional: for judges and shadows
+})
+if err != nil {
+	log.Fatal(err) // invalid arguments only, such as an empty LinkedVariation
+}
+resp, err := rp.Track(ctx, question, func(ctx context.Context) (any, error) {
+	return client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+		Model: rp.Model,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(rp.Prompt.Text), openai.UserMessage(question),
+		},
+	})
+})
+```
+
+| Served | `ResolvePrompt` returns | `Track` records | Log (once per process and config key) |
+| --- | --- | --- | --- |
+| The linked variation (its key equals `LinkedVariation`, exactly), owned by code: `_ldMeta.managedInCode` is `true`, missing, or not a JSON boolean | The code's prompt, model, provider and parameters, unchanged and unrendered; `Source` is `ResolvedSourceLinked` | One run under the linked variation | Info when the code's prompt or model differs from the variation's, once per variation version |
+| The linked variation, owned by LaunchDarkly: `_ldMeta.managedInCode` is `false` (after `ldcli sync prompts detach`, or when a rule gives it to LaunchDarkly) | LaunchDarkly's content, mapped exactly as for another variation; `Source` is `ResolvedSourceVariation` and `VariationKey` is the linked key | One run under the linked variation, with no drift attribute | Info, once per variation version, naming the variation as owned by LaunchDarkly |
+| Another variation (an experiment arm, a guarded rollout's candidate); its `managedInCode` is not read | That variation's prompt, rendered with `Variables` and `ldContext` and converted to the code's shape; its model and provider; its parameters merged key by key over the code's. `Source` is `ResolvedSourceVariation` | One run under that variation | None |
+| A served variation (another, or LaunchDarkly-owned linked) whose content cannot be converted | The code's own values; `Source` is `ResolvedSourceFallback` | Nothing | Warning, once per variation key |
+| Off (flag off or `_ldMeta.enabled` not true) | The code's own values; `Source` is `ResolvedSourceFallback` | Nothing: `Track` just runs the call | Info |
+| Missing, unreachable (no SDK key, init failed, client not ready) or invalid | The code's own values | Nothing | Warning |
+| The SDK fails while resolving | The code's own values | Nothing | Error |
+
+Ownership is read on every evaluation, so a detach takes effect on the next
+`ResolvePrompt` with no app change: the same `LinkedVariation` then runs
+LaunchDarkly's content, and LaunchDarkly edits to it reach production with no
+deploy. Only an explicit `false` moves the linked variation off the code, so
+payloads from older servers, caches and test data keep running the code.
+`VariationMeta.ManagedInCode` is the parsed field (`nil` when it is missing or
+not a boolean).
+
+There is no kill switch: a turned-off config runs the code. To stop the
+prompt from LaunchDarkly, check `InspectConfig` yourself.
+
+`Prompt` holds an instruction string (`Text`) or a message list (`Messages`),
+never both. A served variation in the other shape is converted: system
+messages are joined with `"\n"` into one string (its other messages are
+dropped, with one warning), and an instruction string becomes one `system`
+message.
+
+`Track(ctx, input, call)` returns `call`'s response and error unchanged. A
+run is one `Track` call with its own `runId`: `$ld:ai:generation:success` or
+`:error`, `$ld:ai:duration:total` and `$ld:ai:tokens:*` (when reported), and an
+`invoke_agent` root span with one `chat` span, the `feature_flag` event and
+the `launchdarkly.*` attributes, under the span in `ctx`. When the linked
+variation's prompt or model differs from the code's, the root also carries
+`launchdarkly.code.drift = true`. Output text and usage are read from OpenAI
+Chat Completions and Responses, Anthropic Messages, Bedrock Converse and
+`llms.ContentResponse` responses, a LangChain-style `{content, usage_metadata}`
+message, or a string; another shape records no output or usage and skips the
+judges. A call that panics is tracked as a failed run and the panic
+continues. `ResolvePrompt` reports `client.resolvePrompt`; `Track` reports
+nothing. Content capture follows `ResolvePromptArgs.CaptureContent`, else the
+process default (`Configure`), else on, and gates exactly what it gates for a
+handler.
+
+After a successful run, the served variation's judges run in the background
+on `Handlers` (the prompt form has no handler of its own), and then its
+sampled shadow requests run, which also need a non-empty `input`. A failed
+run starts neither. `Shutdown` cancels background work.
+
+| Option | Meaning |
+| --- | --- |
+| `SkipJudges` + `OnJudgeTask` | Run no judge: each `JudgeTask` goes to `OnJudgeTask`, for `RunJudge`. The callback must only enqueue. `SkipJudges` without it is an error |
+| `SkipShadows` + `OnShadowTask` | Run no shadow: each `ShadowTask` goes to `OnShadowTask`, for `RunShadow`. `SkipShadows` without it is an error |
+| `ShadowTimeout` | As for `Config`: zero means 30 seconds, negative is an error |
+| `Variables` | Render a served variation other than the linked one |
+| `CaptureContent` | Content capture for the run's spans |
 
 ## Shadow requests
 

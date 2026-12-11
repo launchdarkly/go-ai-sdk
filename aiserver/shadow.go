@@ -199,43 +199,52 @@ func startShadows(ctx context.Context, tasks []ShadowTask, handlers []*ProviderH
 }
 
 var (
-	// shadowsRunning counts background shadows, so tests can wait for them.
-	shadowsRunning sync.WaitGroup
-	shadowCancelMu sync.Mutex
-	shadowCancels  = map[*context.CancelFunc]struct{}{}
+	// backgroundRunning counts background work (shadows, and a code-defined
+	// run's judges), so tests can wait for it.
+	backgroundRunning sync.WaitGroup
+	backgroundMu      sync.Mutex
+	backgroundCancels = map[*context.CancelFunc]struct{}{}
 )
 
 func init() {
-	bridge.WaitShadows = shadowsRunning.Wait
-	bridge.OnShutdown(cancelShadows)
+	bridge.WaitShadows = backgroundRunning.Wait
+	bridge.OnShutdown(cancelBackground)
 }
 
-// cancelShadows cancels every running background shadow. Shutdown runs it.
-func cancelShadows(context.Context) {
-	shadowCancelMu.Lock()
-	defer shadowCancelMu.Unlock()
-	for cancel := range shadowCancels {
+// cancelBackground cancels all running background work. Shutdown runs it.
+func cancelBackground(context.Context) {
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	for cancel := range backgroundCancels {
 		(*cancel)()
 	}
-	clear(shadowCancels)
+	clear(backgroundCancels)
 }
 
-// startShadow detaches the shadow from the caller's cancellation, so it
-// outlives the request; it keeps the context's values and trace. Shutdown
-// cancels it.
+// startShadow runs one shadow in the background.
 func startShadow(ctx context.Context, task ShadowTask, handlers []*ProviderHandler) {
+	goBackground(ctx, func(ctx context.Context) { runShadow(ctx, task, handlers) })
+}
+
+// goBackground runs fn on its own goroutine, detached from the caller's
+// cancellation so it outlives the request; ctx keeps its values and trace.
+// Shutdown cancels it. A panic in fn is recovered and logged.
+func goBackground(ctx context.Context, fn func(context.Context)) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	shadowCancelMu.Lock()
-	shadowCancels[&cancel] = struct{}{}
-	shadowCancelMu.Unlock()
-	shadowsRunning.Go(func() {
+	backgroundMu.Lock()
+	backgroundCancels[&cancel] = struct{}{}
+	backgroundMu.Unlock()
+	backgroundRunning.Go(func() {
 		defer func() {
-			shadowCancelMu.Lock()
-			delete(shadowCancels, &cancel)
-			shadowCancelMu.Unlock()
+			if r := recover(); r != nil {
+				sdkLogger().Error("background AI work panicked", "panic", r)
+			}
+			backgroundMu.Lock()
+			delete(backgroundCancels, &cancel)
+			backgroundMu.Unlock()
 			cancel()
 		}()
-		runShadow(ctx, task, handlers)
+		fn(ctx)
 	})
 }
 
@@ -290,11 +299,16 @@ func shadowVariation(raw any) (AiConfig, VariationMeta, bool) {
 	if metaRaw["enabled"] != true {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	// managedInCode is read leniently, as parseMeta reads it: a non-boolean
+	// value is dropped rather than failing the shadow.
+	ownership := parseManagedInCode(metaRaw)
+	delete(metaRaw, "managedInCode")
 	var meta VariationMeta
 	b, _ := json.Marshal(metaRaw)
 	if json.Unmarshal(b, &meta) != nil {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	meta.ManagedInCode = ownership
 	for _, k := range []string{"_ldMeta", "tools", "shadowConfiguration"} {
 		delete(value, k)
 	}

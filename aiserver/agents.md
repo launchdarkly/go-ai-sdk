@@ -25,6 +25,9 @@ handler packages they use.
 | `handlerkit.go` | The handler kit, unexported: `kitComposePrompt`, the span tree (`kitStartHandlerRun`, `kitHandlerRun`), `kitCallableTools` |
 | `kitexport.go` | Registers the handler kit in `internal/bridge` for `internal/handlerkit` |
 | `capture.go` | `Configure`, `SDKOptions`, `ContentCapture`, `ErrConfigureLocked`; binds a handler's capture setting per call |
+| `shadow.go` | Shadow requests: selection, `ShadowTask`, `RunShadow`, and `goBackground` (detached work that `Shutdown` cancels, also used for a code-defined run's judges) |
+| `resolve.go` | Code-defined prompts: `ResolvePrompt`, `ResolvedPrompt.Track`, the linked-variation decision, fallback logging, drift |
+| `resolve_response.go` | Reads output text, usage, model and finish reason from the known provider response shapes for `Track` |
 
 Internal packages: `internal/trajectory`, `internal/judging`
 (judge message history and verdict parsing), `internal/bridge` (shutdown hooks and
@@ -62,8 +65,13 @@ EventChunk, EventDone, EventNodeStart, EventNodeDone, EventHandoff
 ProviderHandler, ProvidesFor, Mode, ModeMessages, ModeAgent,
 CreateHandler, InvokeFunc, StreamFunc, HandlerRequest,
 HandlerResult, HandlerStreamEvent, ToolHandler, ToolFunc, NativeTool, ToolResultString
+// code-defined prompts
+ResolvePrompt, ResolvePromptArgs, ResolvedPrompt, Prompt, ResolvedSource,
+ResolvedSourceLinked, ResolvedSourceVariation, ResolvedSourceFallback
 // judges
 RunJudge, JudgeTask, JudgeResult, JudgeRunResult
+// shadow requests
+RunShadow, ShadowTask, ShadowResult, ShadowVariables
 // registry, utils, telemetry
 Registry, RegistryEntries, NewRegistry, Compose, ParseTemplate, WithConversationID,
 ConversationIDSpanProcessor, Track, PackageName, PackageVersion
@@ -121,8 +129,8 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    the slot (rule id or `fallthrough`), drops expired, unsampled, invalid and
    unroutable entries, and builds `ShadowTask`s with A's `runId` and variation
    key. With `SkipShadows` they go on `ProviderResponse.ShadowTasks` / the done
-   event's `ShadowTasks`; otherwise `startShadow` runs each on
-   `context.WithoutCancel`, tracked in `shadowsRunning` and cancelled by
+   event's `ShadowTasks`; otherwise `startShadow` runs each through
+   `goBackground` on `context.WithoutCancel`, tracked in `backgroundRunning` and cancelled by
    `Shutdown` through `bridge.OnShutdown`. `runShadow` (background and
    `RunShadow`) runs B through core `Invoke` with a fixed `Variation`,
    `ExistingClient`, `NoUsage`, `NoFlagEvent`, `LogJudgeErrors`,
@@ -132,6 +140,45 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    shadows. Preparing shadows never fails A (panics recovered and logged).
    Sampling is `sha1("<id>.<canonical key>")[:15] / 0xFFFFFFFFFFFFFFF`
    (`inShadowSample`). `bridge.WaitShadows` lets other packages' tests wait.
+
+### `ResolvePrompt` / `Track` flow
+
+1. Report `client.resolvePrompt`, then validate the arguments: an empty
+   `LinkedVariation`, both prompt shapes, `SkipJudges` / `SkipShadows`
+   without their callback, or a negative `ShadowTimeout` return an error with
+   the code's fallback. No other condition returns an error.
+2. Evaluate once through `readVariationWith` with `shadowEval.variation`
+   (lazy `InitClient`, the detail reason, `shadowConfiguration` removed).
+   An init error or `ld.ErrClientNotInitialized` / a `CLIENT_NOT_READY`
+   reason is unreachable, another `ErrConfigNotFound` is missing, then off,
+   then invalid (`kitParseAiConfig`). Each falls back to the code's own values
+   (`run == nil`) and is logged once per process through `logOnce`, keyed by
+   config key and condition; `Shutdown` clears the keys. A panic anywhere is
+   recovered, logged at error and falls back.
+3. The served key equal to `LinkedVariation` (exact match) and code-owned
+   (`VariationMeta.codeOwned`: `ManagedInCode` nil or true; `parseMeta` sets it
+   through `parseManagedInCode` only for a JSON boolean, and `shadowVariation`
+   reads it the same way so a non-boolean never fails a shadow) returns copies of
+   the code's values; `codeDrifts` compares the code's prompt and model with
+   the variation's (trailing whitespace trimmed, model only when the code
+   names one) and sets `launchdarkly.code.drift` on the run's root through
+   `RunOptions.SpanAttributes`. A LaunchDarkly-owned linked variation
+   (`ManagedInCode` false) logs once per variation version and takes the next
+   path, with no drift. `mapVariation` (another key, or the detached linked
+   one) returns `servedPrompt` (rendered, converted to the code's shape) and
+   its model, provider and merged parameters; a panic while converting falls
+   back to the code's values with one "cannot run" warning per variation key.
+4. `Track` builds a one-off `ProviderHandler` (via `createHandler`, with the
+   args' `CaptureContent`) whose `Invoke` opens the kit span tree, runs the
+   app's call under the root's context as one `chat` turn, and reads the
+   response with `readResponse`; `executeAndTrack` then does all the event
+   bookkeeping, as for `Config`. The call's own response and error are
+   returned unchanged.
+5. `afterRun`: with judges and `SkipJudges`, `buildJudgeTasks` goes to
+   `OnJudgeTask`; otherwise `goBackground` runs `runJudges`
+   (`existingClient`, `logErrors`) and then dispatches shadows. Shadows
+   (`selectShadowTasks` through `AIConfig.shadowTasks`) need `Handlers` and a
+   non-empty input, else one debug log. Callback panics are logged.
 
 ### Content capture
 
@@ -211,5 +258,8 @@ reuse an LD client you already built.
   call, before exporting to a collector that must not hold prompt text.
 - **Configure after the first call cannot change the effective value.** It
   returns `ErrConfigureLocked` until `Shutdown`.
+- **`ResolvePrompt` has no handler of its own.** Its judges and shadows run
+  only on `ResolvePromptArgs.Handlers`, and shadows also need a non-empty
+  `input` on `Track`.
 - **Judges need a handler for their own provider.** A judge whose provider no
   handler covers is skipped, not run against the wrong API.
