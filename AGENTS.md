@@ -181,7 +181,7 @@ which streams in the background from `Start` until `Close`; `WaitForSkills`
 takes a timeout. Calls block until done; callers add goroutines. A goroutine
 that outlives its call has an owner the caller can stop: `Close`
 (`skills.SkillWatcher`, `LaunchDarklySkillStore`) or `aiserver.Shutdown` (shadow
-requests). Streams are `iter.Seq2[T, error]` and stop cleanly when the consumer
+requests, and a `ResolvePrompt` run's background judges). Streams are `iter.Seq2[T, error]` and stop cleanly when the consumer
 breaks.
 
 ### Options

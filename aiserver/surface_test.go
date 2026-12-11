@@ -23,8 +23,9 @@ var rootSurface = []string{
 	"InputDetails", "InspectConfig", "InspectResult", "InvokeFunc", "JudgeConfiguration", "JudgeRef",
 	"JudgeResult", "JudgeRunResult", "JudgeTask", "LDClient", "Message", "Mode", "ModeAgent", "ModeMessages",
 	"Model", "NativeGraphRunner", "NativeTool", "NewCallOptions", "NewRegistry", "PackageName",
-	"PackageVersion", "ParseTemplate", "ProviderHandler", "ProviderResponse", "ProvidesFor", "Registry",
-	"RegistryEntries", "ResolveGraph", "RouteResult", "RunJudge", "RunNodeOptions", "RunShadow", "SDKOptions", "SetLogger",
+	"PackageVersion", "ParseTemplate", "Prompt", "ProviderHandler", "ProviderResponse", "ProvidesFor", "Registry",
+	"RegistryEntries", "ResolveGraph", "ResolvePrompt", "ResolvePromptArgs", "ResolvedPrompt", "ResolvedSource",
+	"ResolvedSourceFallback", "ResolvedSourceLinked", "ResolvedSourceVariation", "RouteResult", "RunJudge", "RunNodeOptions", "RunShadow", "SDKOptions", "SetLogger",
 	"ShadowResult", "ShadowTask", "ShadowVariables", "Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
 	"ToolResultString", "Track", "TrackData", "TraverseVisitor", "VariationMeta", "WithConversationID",
 	"WithHistory", "WithVariables",
@@ -119,12 +120,14 @@ func TestNoSkillsNameOnRoot(t *testing.T) {
 
 // handlerKitNames are the handler-kit and drift names that are not public
 // API. Handler packages reach the kit through internal/handlerkit and
-// internal/kitbase; none of these may come back onto the root.
+// internal/kitbase; none of these may come back onto the root. Prompt is not
+// listed: the root's Prompt is the code-defined prompt ResolvePrompt takes,
+// not the kit's composed prompt (internal/handlerkit.Prompt).
 var handlerKitNames = []string{
 	"BuildJudgeTasks", "BuildJudgeTasksArgs", "CallableTools", "ComposePrompt", "ContentText",
 	"ContextIdentity", "ContextToMap", "DefaultOTLPEndpoint", "FormattingInstructions", "GraphSpanName",
 	"GraphTopology", "GraphTopologyEdge", "HandlerRun", "HandlerSpanOptions", "ImageURL", "NormalizeMode",
-	"OutputFormatInstruction", "ParseAiConfig", "ParseJSONWithPossibleFences", "ParseUsage", "Prompt",
+	"OutputFormatInstruction", "ParseAiConfig", "ParseJSONWithPossibleFences", "ParseUsage",
 	"RegisterAiSdkPackage", "ReportUsage", "SelectHandler", "SetLDSpanAttributes", "SetLDSpanAttributesFor",
 	"SetUsageSpanAttributes", "SpanUsage", "StartHandlerRun", "TracerPrefix", "TrackGraphEvent", "VarLD",
 	"VarLDContext", "WildcardProvider", "WithOutputFormat", "WrapToolHandlers",

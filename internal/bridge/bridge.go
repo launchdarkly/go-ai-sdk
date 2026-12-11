@@ -54,7 +54,8 @@ type RunOptions struct {
 	ShadowEvents bool
 }
 
-// WaitShadows blocks until every background shadow request has finished.
+// WaitShadows blocks until all background work (shadow requests, and a
+// code-defined run's judges) has finished.
 // Set by the core package at init; tests use it.
 var WaitShadows func()
 
