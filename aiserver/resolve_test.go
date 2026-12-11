@@ -1017,3 +1017,212 @@ func TestReadResponseShapes(t *testing.T) {
 		}
 	}
 }
+
+// --- who owns the linked variation (_ldMeta.managedInCode) ----------------
+
+func TestParseMetaManagedInCode(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name  string
+		meta  map[string]any
+		want  *bool
+		owned bool
+	}{
+		{"absent", map[string]any{}, nil, true},
+		{"true", map[string]any{"managedInCode": true}, &yes, true},
+		{"false", map[string]any{"managedInCode": false}, &no, false},
+		{"string", map[string]any{"managedInCode": "false"}, nil, true},
+		{"number", map[string]any{"managedInCode": 0.0}, nil, true},
+		{"null", map[string]any{"managedInCode": nil}, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.meta["enabled"] = true
+			m := parseMeta(tc.meta)
+			if !reflect.DeepEqual(m.ManagedInCode, tc.want) || m.codeOwned() != tc.owned {
+				t.Errorf("ManagedInCode %v owned %v, want %v %v", m.ManagedInCode, m.codeOwned(), tc.want, tc.owned)
+			}
+			// A shadow variation reads it the same way, and a non-boolean value
+			// does not fail the shadow.
+			raw := shadowCandidate()
+			for k, v := range tc.meta {
+				raw["_ldMeta"].(map[string]any)[k] = v
+			}
+			_, sm, ok := shadowVariation(raw)
+			if !ok || !reflect.DeepEqual(sm.ManagedInCode, tc.want) {
+				t.Errorf("shadow variation ok %v ManagedInCode %v", ok, sm.ManagedInCode)
+			}
+		})
+	}
+}
+
+// withOwnership is the linked variation with _ldMeta.managedInCode set to
+// value; absent leaves the field out.
+func withOwnership(value any, absent bool) map[string]any {
+	v := linkedVariation(nil)
+	if !absent {
+		v["_ldMeta"].(map[string]any)["managedInCode"] = value
+	}
+	return v
+}
+
+// The code's prompt differs from the variation's in these tests, so whose
+// content runs is visible.
+func driftedArgs() ResolvePromptArgs {
+	a := codeArgs()
+	a.Prompt = Prompt{Text: "The code's newer prompt."}
+	return a
+}
+
+func TestResolvePromptCodeOwnedLinkedVariation(t *testing.T) {
+	cases := []struct {
+		name   string
+		value  any
+		absent bool
+	}{{"managedInCode true", true, false}, {"managedInCode absent", nil, true},
+		{"managedInCode \"false\"", "false", false}, {"managedInCode 0", 0, false}, {"managedInCode null", nil, false}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := withResolveFake(t, map[string]any{"cfg": withOwnership(tc.value, tc.absent)})
+			exp := withStampedSpans(t)
+			args := driftedArgs()
+			rp, err := ResolvePrompt(bg, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rp.Source != ResolvedSourceLinked || rp.VariationKey != "code" || rp.Prompt.Text != args.Prompt.Text ||
+				!reflect.DeepEqual(rp.Parameters, args.Parameters) {
+				t.Fatalf("code-owned linked variation returned %+v", rp)
+			}
+			_, _ = rp.Track(bg, "hi", okCall("ok"))
+			if succ := d.events("$ld:ai:generation:success"); len(succ) != 1 || succ[0].Data["variationKey"] != "code" {
+				t.Errorf("success events %v", succ)
+			}
+			drift := false
+			for _, s := range exp.GetSpans() {
+				drift = drift || (s.Name == "invoke_agent" && spanAttr(s, codeDriftAttribute) == "true")
+			}
+			if !drift {
+				t.Error("a code-owned linked variation that differs has no drift attribute")
+			}
+		})
+	}
+}
+
+func TestResolvePromptLaunchDarklyOwnedLinkedVariation(t *testing.T) {
+	d := withResolveFake(t, map[string]any{"cfg": withOwnership(false, false)})
+	exp := withStampedSpans(t)
+	logs := recordLogs(t)
+	args := driftedArgs()
+	before := snapshot(t, args)
+	for range 2 {
+		rp, err := ResolvePrompt(bg, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// LaunchDarkly's content, rendered and mapped as for another variation.
+		if rp.Source != ResolvedSourceVariation || rp.VariationKey != "code" {
+			t.Fatalf("source %q variation %q", rp.Source, rp.VariationKey)
+		}
+		if rp.Prompt.Text != "You are a brief helper." || rp.Model != "gpt-code" || rp.Provider != "OpenAI" {
+			t.Errorf("content %+v", rp)
+		}
+		if want := map[string]any{"temperature": 0.9, "top_p": 0.8}; !reflect.DeepEqual(rp.Parameters, want) {
+			t.Errorf("parameters %v, want %v", rp.Parameters, want)
+		}
+		_, _ = rp.Track(bg, "hi", okCall("ok"))
+	}
+	if snapshot(t, args) != before {
+		t.Error("the code's values were mutated")
+	}
+	for _, e := range d.events("$ld:ai:generation:success") {
+		if e.Data["variationKey"] != "code" || e.Data["version"] != 2.0 {
+			t.Errorf("tracked under %v, want the linked variation", e.Data)
+		}
+	}
+	if n := len(d.events("$ld:ai:generation:success")); n != 2 {
+		t.Errorf("%d runs tracked, want 2", n)
+	}
+	for _, s := range exp.GetSpans() {
+		if spanAttr(s, codeDriftAttribute) != "" {
+			t.Errorf("a LaunchDarkly-owned linked variation has the drift attribute on %s", s.Name)
+		}
+	}
+	if n := logs.matching(slog.LevelInfo, "differs"); n != 0 {
+		t.Errorf("drift logged %d times", n)
+	}
+	if n := logs.matching(slog.LevelInfo, "owned by LaunchDarkly"); n != 1 {
+		t.Errorf("ownership logged %d times, want once", n)
+	}
+}
+
+// Ownership is read on every evaluation: a flip between two calls takes
+// effect on the next call.
+func TestResolvePromptOwnershipFlipsBetweenCalls(t *testing.T) {
+	d := withResolveFake(t, map[string]any{"cfg": withOwnership(true, false)})
+	logs := recordLogs(t)
+	args := driftedArgs()
+	first, _ := ResolvePrompt(bg, args)
+	d.mu.Lock()
+	d.variations["cfg"] = withOwnership(false, false)
+	d.mu.Unlock()
+	second, _ := ResolvePrompt(bg, args)
+	if first.Source != ResolvedSourceLinked || first.Prompt.Text != args.Prompt.Text {
+		t.Errorf("first call %+v, want the code's content", first)
+	}
+	if second.Source != ResolvedSourceVariation || second.Prompt.Text != "You are a brief helper." {
+		t.Errorf("second call %+v, want LaunchDarkly's content", second)
+	}
+	if n := logs.matching(slog.LevelInfo, "owned by LaunchDarkly"); n != 1 {
+		t.Errorf("ownership logged %d times, want once", n)
+	}
+}
+
+// managedInCode is read only for the linked variation.
+func TestResolvePromptOwnershipIgnoredOnAnotherVariation(t *testing.T) {
+	v := otherVariation(nil)
+	v["_ldMeta"].(map[string]any)["managedInCode"] = true
+	withResolveFake(t, map[string]any{"cfg": v})
+	rp, _ := ResolvePrompt(bg, codeArgs())
+	if rp.Source != ResolvedSourceVariation || rp.VariationKey != "candidate" || rp.Prompt.Text != "Be brief for user-123." {
+		t.Errorf("another variation with managedInCode true returned %+v", rp)
+	}
+}
+
+// panicMarshaler fails while a template renders it.
+type panicMarshaler struct{}
+
+func (panicMarshaler) MarshalJSON() ([]byte, error) { panic("cannot encode") }
+
+// Content that cannot be converted runs the code's own values, untracked,
+// with one warning: on a LaunchDarkly-owned linked variation and on another
+// variation.
+func TestResolvePromptContentThatCannotBeConvertedFallsBack(t *testing.T) {
+	for name, variation := range map[string]map[string]any{
+		"LaunchDarkly-owned linked variation": withOwnership(false, false),
+		"another variation":                   otherVariation(nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := withResolveFake(t, map[string]any{"cfg": variation})
+			logs := recordLogs(t)
+			args := driftedArgs()
+			args.Variables = map[string]any{"tone": panicMarshaler{}}
+			for range 2 {
+				rp, err := ResolvePrompt(bg, args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rp.Source != ResolvedSourceFallback || rp.Prompt.Text != args.Prompt.Text || rp.VariationKey != "" {
+					t.Fatalf("returned %+v, want the code's fallback", rp)
+				}
+				_, _ = rp.Track(bg, "hi", okCall("ok"))
+			}
+			if ev := aiEvents(d.fakeLD); len(ev) != 0 {
+				t.Errorf("tracked %v", ev)
+			}
+			if n := logs.matching(slog.LevelWarn, "cannot be converted"); n != 1 {
+				t.Errorf("warned %d times, want once", n)
+			}
+		})
+	}
+}

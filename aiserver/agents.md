@@ -155,13 +155,19 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    (`run == nil`) and is logged once per process through `logOnce`, keyed by
    config key and condition; `Shutdown` clears the keys. A panic anywhere is
    recovered, logged at error and falls back.
-3. The served key equal to `LinkedVariation` (exact match) returns copies of
+3. The served key equal to `LinkedVariation` (exact match) and code-owned
+   (`VariationMeta.codeOwned`: `ManagedInCode` nil or true; `parseMeta` sets it
+   through `parseManagedInCode` only for a JSON boolean, and `shadowVariation`
+   reads it the same way so a non-boolean never fails a shadow) returns copies of
    the code's values; `codeDrifts` compares the code's prompt and model with
    the variation's (trailing whitespace trimmed, model only when the code
    names one) and sets `launchdarkly.code.drift` on the run's root through
-   `RunOptions.SpanAttributes`. Another key returns `servedPrompt` (rendered,
-   converted to the code's shape) and its model, provider and merged
-   parameters.
+   `RunOptions.SpanAttributes`. A LaunchDarkly-owned linked variation
+   (`ManagedInCode` false) logs once per variation version and takes the next
+   path, with no drift. `mapVariation` (another key, or the detached linked
+   one) returns `servedPrompt` (rendered, converted to the code's shape) and
+   its model, provider and merged parameters; a panic while converting falls
+   back to the code's values with one "cannot run" warning per variation key.
 4. `Track` builds a one-off `ProviderHandler` (via `createHandler`, with the
    args' `CaptureContent`) whose `Invoke` opens the kit span tree, runs the
    app's call under the root's context as one `chat` turn, and reads the

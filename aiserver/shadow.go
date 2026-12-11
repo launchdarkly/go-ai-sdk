@@ -299,11 +299,16 @@ func shadowVariation(raw any) (AiConfig, VariationMeta, bool) {
 	if metaRaw["enabled"] != true {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	// managedInCode is read leniently, as parseMeta reads it: a non-boolean
+	// value is dropped rather than failing the shadow.
+	ownership := parseManagedInCode(metaRaw)
+	delete(metaRaw, "managedInCode")
 	var meta VariationMeta
 	b, _ := json.Marshal(metaRaw)
 	if json.Unmarshal(b, &meta) != nil {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	meta.ManagedInCode = ownership
 	for _, k := range []string{"_ldMeta", "tools", "shadowConfiguration"} {
 		delete(value, k)
 	}

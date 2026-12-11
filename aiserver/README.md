@@ -258,11 +258,21 @@ resp, err := rp.Track(ctx, question, func(ctx context.Context) (any, error) {
 
 | Served | `ResolvePrompt` returns | `Track` records | Log (once per process and config key) |
 | --- | --- | --- | --- |
-| The linked variation (its key equals `LinkedVariation`, exactly) | The code's prompt, model, provider and parameters, unchanged and unrendered; `Source` is `ResolvedSourceLinked` | One run under the linked variation | Info when the code's prompt or model differs from the variation's, once per variation version |
-| Another variation (an experiment arm, a guarded rollout's candidate) | That variation's prompt, rendered with `Variables` and `ldContext` and converted to the code's shape; its model and provider; its parameters merged key by key over the code's. `Source` is `ResolvedSourceVariation` | One run under that variation | None |
+| The linked variation (its key equals `LinkedVariation`, exactly), owned by code: `_ldMeta.managedInCode` is `true`, missing, or not a JSON boolean | The code's prompt, model, provider and parameters, unchanged and unrendered; `Source` is `ResolvedSourceLinked` | One run under the linked variation | Info when the code's prompt or model differs from the variation's, once per variation version |
+| The linked variation, owned by LaunchDarkly: `_ldMeta.managedInCode` is `false` (after `ldcli sync prompts detach`, or when a rule gives it to LaunchDarkly) | LaunchDarkly's content, mapped exactly as for another variation; `Source` is `ResolvedSourceVariation` and `VariationKey` is the linked key | One run under the linked variation, with no drift attribute | Info, once per variation version, naming the variation as owned by LaunchDarkly |
+| Another variation (an experiment arm, a guarded rollout's candidate); its `managedInCode` is not read | That variation's prompt, rendered with `Variables` and `ldContext` and converted to the code's shape; its model and provider; its parameters merged key by key over the code's. `Source` is `ResolvedSourceVariation` | One run under that variation | None |
+| A served variation (another, or LaunchDarkly-owned linked) whose content cannot be converted | The code's own values; `Source` is `ResolvedSourceFallback` | Nothing | Warning, once per variation key |
 | Off (flag off or `_ldMeta.enabled` not true) | The code's own values; `Source` is `ResolvedSourceFallback` | Nothing: `Track` just runs the call | Info |
 | Missing, unreachable (no SDK key, init failed, client not ready) or invalid | The code's own values | Nothing | Warning |
 | The SDK fails while resolving | The code's own values | Nothing | Error |
+
+Ownership is read on every evaluation, so a detach takes effect on the next
+`ResolvePrompt` with no app change: the same `LinkedVariation` then runs
+LaunchDarkly's content, and LaunchDarkly edits to it reach production with no
+deploy. Only an explicit `false` moves the linked variation off the code, so
+payloads from older servers, caches and test data keep running the code.
+`VariationMeta.ManagedInCode` is the parsed field (`nil` when it is missing or
+not a boolean).
 
 There is no kill switch: a turned-off config runs the code. To stop the
 prompt from LaunchDarkly, check `InspectConfig` yourself.

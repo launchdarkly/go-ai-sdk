@@ -48,11 +48,12 @@ func (p Prompt) isMessages() bool { return p.Messages != nil }
 type ResolvedSource string
 
 const (
-	// ResolvedSourceLinked: the linked variation was served, so the content
-	// is the code's own.
+	// ResolvedSourceLinked: the linked variation was served and code owns it,
+	// so the content is the code's own.
 	ResolvedSourceLinked ResolvedSource = "linked"
-	// ResolvedSourceVariation: another variation was served, so the content
-	// is that variation's.
+	// ResolvedSourceVariation: another variation was served, or the linked
+	// variation owned by LaunchDarkly (_ldMeta.managedInCode false), so the
+	// content is that variation's.
 	ResolvedSourceVariation ResolvedSource = "variation"
 	// ResolvedSourceFallback: the config is off, missing, unreachable or
 	// invalid, so the content is the code's own and nothing is tracked.
@@ -68,8 +69,9 @@ type ResolvePromptArgs struct {
 	// Context is the LaunchDarkly context the config is evaluated for.
 	Context ldcontext.Context
 	// LinkedVariation is the key of the variation this code is linked to
-	// (`ldcli sync prompts link`). When it is served, the code's prompt runs
-	// unchanged. The comparison is exact: a key that differs only by case is
+	// (`ldcli sync prompts link`). When it is served and code owns it, the
+	// code's prompt runs unchanged; once LaunchDarkly owns it
+	// (_ldMeta.managedInCode false), its LaunchDarkly content runs. The comparison is exact: a key that differs only by case is
 	// another variation. Empty is an error.
 	LinkedVariation string
 	// Prompt is the code's prompt.
@@ -152,13 +154,20 @@ type promptRun struct {
 // ResolvePrompt evaluates the AI Config args.Key once for args.Context and
 // decides what the code runs:
 //
-//   - The linked variation served: the code's prompt, model and parameters,
-//     unchanged, tracked under the linked variation. When the code and the
-//     variation differ, the run's root span carries launchdarkly.code.drift.
+//   - The linked variation served and owned by code (_ldMeta.managedInCode
+//     true, missing or not a boolean): the code's prompt, model and
+//     parameters, unchanged, tracked under the linked variation. When the
+//     code and the variation differ, the run's root span carries
+//     launchdarkly.code.drift.
+//   - The linked variation served and owned by LaunchDarkly (managedInCode
+//     false, after `ldcli sync prompts detach`): mapped as another
+//     variation, tracked under the linked variation, with no drift. An info
+//     line is logged once per variation version.
 //   - Another variation served: that variation's prompt (rendered with
 //     args.Variables and ldContext, converted to the code's shape), model,
 //     provider and parameters (merged key by key over the code's), tracked
-//     under that variation.
+//     under that variation. Content that cannot be converted runs the code's
+//     values, untracked, with a warning.
 //   - Off, missing, unreachable or invalid: the code's own values, with no
 //     events; each condition is logged once per process and config key.
 //
@@ -215,7 +224,8 @@ func resolvePrompt(ctx context.Context, args ResolvePromptArgs) (out *ResolvedPr
 		timeout = defaultShadowTimeout
 	}
 	run := &promptRun{args: args, cfg: cfg, meta: *meta, value: value, shadows: shadows, timeout: timeout}
-	if meta.VariationKey == args.LinkedVariation {
+	linked := meta.VariationKey == args.LinkedVariation
+	if linked && meta.codeOwned() {
 		run.drift = codeDrifts(args, cfg)
 		if run.drift {
 			logOnce(slog.LevelInfo, fmt.Sprintf("%s|drift|%s|%d", args.Key, meta.VariationKey, meta.Version),
@@ -227,6 +237,31 @@ func resolvePrompt(ctx context.Context, args ResolvePromptArgs) (out *ResolvedPr
 			Parameters: maps.Clone(args.Parameters), Source: ResolvedSourceLinked, VariationKey: meta.VariationKey, run: run,
 		}
 	}
+	if linked {
+		// Detached: LaunchDarkly owns the linked variation, so its content runs,
+		// mapped exactly as another variation's.
+		logOnce(slog.LevelInfo, fmt.Sprintf("%s|detached|%s|%d", args.Key, meta.VariationKey, meta.Version),
+			"The linked variation is owned by LaunchDarkly (managedInCode is false); running its content instead of the code's",
+			"configKey", args.Key, "variationKey", meta.VariationKey, "version", meta.Version)
+	}
+	return mapVariation(args, cfg, *meta, run)
+}
+
+// mapVariation is the served variation's content as a copy in the code's
+// shape, tracked under that variation: the "another variation" row, and the
+// linked variation once LaunchDarkly owns it. The prompt form takes any
+// provider, so the only content it cannot run is content that fails to
+// convert (rendering a variable panics, for one): then the code's own values
+// run, untracked, with one warning per variation key.
+func mapVariation(args ResolvePromptArgs, cfg AiConfig, meta VariationMeta, run *promptRun) (out *ResolvedPrompt) {
+	defer func() {
+		if r := recover(); r != nil {
+			logOnce(slog.LevelWarn, args.Key+"|cannot_run|"+meta.VariationKey,
+				"Running the code-defined prompt: the served variation's content cannot be converted",
+				"configKey", args.Key, "variationKey", meta.VariationKey, "reason", fmt.Sprint(r))
+			out = codeFallback(args)
+		}
+	}()
 	vars := maps.Clone(args.Variables)
 	if vars == nil {
 		vars = map[string]any{}

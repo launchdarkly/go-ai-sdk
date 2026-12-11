@@ -100,6 +100,7 @@ func parseMeta(m map[string]any) *VariationMeta {
 		n := int(v)
 		meta.ModelVersion = &n
 	}
+	meta.ManagedInCode = parseManagedInCode(m)
 	return meta
 }
 
