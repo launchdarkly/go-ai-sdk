@@ -146,6 +146,7 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
+	SkipShadows  bool
 	Variables    map[string]any
 	Handler      Options
 }

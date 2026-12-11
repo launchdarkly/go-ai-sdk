@@ -9,7 +9,7 @@ Internals follow Go idiom (see [Language idioms](#language-idioms)).
 
 ```
 Tier 0  aiserver                 core: no provider SDK imports
-        experimental/shadowrequests  experimental: shadow requests
+        experimental/shadowrequests  deprecated: wrappers over the core shadow requests
         internal/{bridge,trajectory,judging}   shared internals
         internal/kitbase     type-free handler-kit helpers (SpanUsage, HandlerSpanOptions, Run, ...); imports nothing from aiserver
         internal/handlerkit  typed access to the handler kit that stays unexported in aiserver; imports aiserver, never imported by it
@@ -159,7 +159,8 @@ when Go needs a named type for a field, parameter or result.
 
 One module. A core feature may be its own package next to `aiserver` (for
 example `skills`, `evaluations`) that imports `aiserver`. Experimental names live
-only in an `experimental/<feature>` package (today `experimental/shadowrequests`).
+only in an `experimental/<feature>` package (none today; `experimental/shadowrequests`
+keeps deprecated wrappers of the core shadow requests until the next major release).
 Shared code goes in `internal/`. The tier rules are in Package hierarchy above.
 
 ### Naming
@@ -196,7 +197,7 @@ A one-of-several argument is a sealed interface (`Dataset`), not `any`.
 
 Standard `testing`, table tests, hand-written fakes (`fake_test.go`); no network
 (`httptest` for HTTP). Core packages pin their exported names in a surface test
-(`surface_test.go`; `shadow_requests_surface_test.go` for shadow requests). CI runs
+(`surface_test.go`; `shadow_requests_surface_test.go` for the deprecated shadow requests wrappers). CI runs
 `go test -race -shuffle=on ./...`, so a test of a once-per-process effect (usage
 reporting, the global tracer) must not depend on test order: reset the global
 first (`aiserver.Shutdown` clears the usage records and the SDK's tracer provider).
@@ -240,5 +241,5 @@ PRs are squash-merged and the title becomes the commit, which release-please tur
 
 - Use conventional commits: `feat`, `fix`, `perf`, `revert` show in the changelog; `docs`, `chore`, `refactor`, `test`, `build`, `ci`, `style` are hidden. Add `!` for breaking changes.
 - The scope names the package or area (`graph`, `lifecycle`, `evaluations`). Never put a ticket key in the PR title, commit scope or PR body. The branch name carries it (`user/TICKET/description`).
-- `shadow-requests` routes `feat`/`fix`/`perf` to **Experimental**. It must be exactly that, lowercase, and the only scope.
+- An experimental feature's scope routes `feat`/`fix`/`perf` to **Experimental** through `changelog-sections` in `release-please-config.json`. No feature is experimental today; shadow requests (`shadow-requests`) are core, so that scope is listed under Features.
 - Wrong title after merge? Add a `BEGIN_COMMIT_OVERRIDE` / `END_COMMIT_OVERRIDE` block to the PR body before the release PR merges.

@@ -116,7 +116,7 @@ func TestShadowEventKeys(t *testing.T) {
 				o.set(j.b)
 				opts := ShadowOptions{Timeout: 50 * time.Millisecond}
 				if deferred {
-					res := RunShadow(context.Background(), judgedTask(t, mustShadow(t, j.handlers(), opts)), j.handlers())
+					res := RunShadow(context.Background(), judgedTask(t, j.handlers(), opts), j.handlers())
 					if (res.Error == "") != (o.name == "success") {
 						t.Fatalf("error %q", res.Error)
 					}
@@ -142,9 +142,9 @@ func TestShadowEventKeys(t *testing.T) {
 						t.Errorf("served key %s is under %s", k, bridge.ShadowEventPrefix)
 					}
 				}
-				wantUsage := []string{"experimental.shadowConfig"}
+				wantUsage := []string{"client.config.invoke"}
 				if deferred {
-					wantUsage = append(wantUsage, "experimental.runShadow")
+					wantUsage = append(wantUsage, "client.runShadow")
 				}
 				if !slices.Equal(usage, wantUsage) {
 					t.Errorf("usage %v, want exactly %v on %s", usage, wantUsage, usageEvent)

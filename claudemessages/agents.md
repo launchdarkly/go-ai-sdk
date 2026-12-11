@@ -26,7 +26,7 @@ const PackageName, PackageVersion, SpanName
 var ErrToolNotFound error
 type Options struct{ Client *anthropic.Client; APIKey string; MaxRetries *int; CaptureContent aiserver.ContentCapture }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; Variables; Handler Options }
 func ClaudeMessages(ctx, configKey, userInput string, userCtx ldcontext.Context, *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
 

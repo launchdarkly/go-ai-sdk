@@ -34,7 +34,7 @@ var ErrUnsupportedContent error
 var ErrToolNotFound error
 type Options struct{ Client *bedrockruntime.Client; APIKey, Region string; ModelOptions func(aiserver.AiConfig) *bedrockruntime.ConverseInput; CaptureContent aiserver.ContentCapture; MaxSteps int }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers map[string]aiserver.ToolHandler; Registry *aiserver.Registry; SkipJudges bool; Variables map[string]any; Handler Options }
+type InvokeOptions struct{ ToolHandlers map[string]aiserver.ToolHandler; Registry *aiserver.Registry; SkipJudges bool; SkipShadows bool; Variables map[string]any; Handler Options }
 func BedrockAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 func BedrockGraph(key string, opts aiserver.GraphOptions, handlerOpts Options) (*aiserver.AgentGraph, error)
 ```
