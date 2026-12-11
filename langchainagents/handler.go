@@ -72,7 +72,7 @@ type Options struct {
 	Model llms.Model
 	// ModelFactory is called per request when Model is nil. When both are nil
 	// the handler builds a built-in llms model from config.provider.name:
-	// "anthropic", "bedrock", or OpenAI for anything else.
+	// "anthropic", "bedrock", "gemini", or OpenAI for anything else.
 	ModelFactory ModelFactory
 	// CaptureContent gates prompt, completion, tool and judge-explanation
 	// content on spans. CaptureDefault follows aiserver.Configure, else on.
@@ -155,7 +155,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	}
 	tools, fns := langchainwire.BuildTools(cfg, req.ToolHandlers)
 	a := &reactAgent{
-		model: model, tools: tools, system: p.System, opts: langchainwire.CallOptions(cfg.Model.Parameters),
+		model: model, tools: tools, system: p.System, opts: langchainwire.ModelCallOptions(cfg),
 		modelName: cfg.Model.Name, run: r, onText: onText,
 		exec: func(ctx context.Context, tc llms.ToolCall) (llms.MessageContent, *stategraph.Command, error) {
 			m, err := langchainwire.RunTool(ctx, r, fns, tc)
