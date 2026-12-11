@@ -29,7 +29,7 @@ var ErrToolNotFound error
 var ErrMaxSteps error
 type Options struct{ Client *bedrockruntime.Client; APIKey, Region string; ConverseOptions func(aiserver.AiConfig) *bedrockruntime.ConverseInput; CaptureContent aiserver.ContentCapture }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers map[string]aiserver.ToolHandler; Registry *aiserver.Registry; SkipJudges bool; Variables map[string]any; Handler Options }
+type InvokeOptions struct{ ToolHandlers map[string]aiserver.ToolHandler; Registry *aiserver.Registry; SkipJudges bool; SkipShadows bool; Variables map[string]any; Handler Options }
 func BedrockMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
 

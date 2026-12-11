@@ -28,7 +28,7 @@ handler packages they use.
 
 Internal packages: `internal/trajectory`, `internal/judging`
 (judge message history and verdict parsing), `internal/bridge` (shutdown hooks and
-the shared logger, used by `skills`, the experimental entry point and handler
+the shared logger, used by `skills`, the deprecated shadow requests wrappers and handler
 packages), `internal/telemetry` (the content gate's state and per-call binding, GenAI chat/tool content writers, span-attribute and
 span-counter bindings, tracer flush), `internal/sdkapi` (handler-package entry
 points: `CreateHandler` without a usage report, `StartInvocation` for native
@@ -78,7 +78,7 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
   so the next call retries. `stateMu` guards the client only briefly, so
   `GetClient` and tracking never wait on a slow initialization.
 - `Shutdown` swaps state out under the lock, runs the bridge shutdown hooks
-  (Agent Skills state, experimental features; panics recovered), shuts the
+  (Agent Skills state, running shadow requests; panics recovered), shuts the
   tracer provider down, then flushes and closes the client. Calling it twice is a no-op.
 - `$ld:ai:sdk:info` is sent once per registered package per client;
   `$ld:ai:sdk:usage` once per helper per client, held until a client exists.
@@ -113,6 +113,25 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
 6. Run judges inline, or build `JudgeTasks` when `SkipJudges`. A judge's own
    `outputFormat` is dropped (warned once at resolution; `RunJudge` also drops it
    from older tasks), since the verdict is always `{score, reasoning}`.
+7. Shadow requests (`shadow.go`). A run with no `RunOptions.Variation`
+   evaluates its flag through `shadowEval.variation`: `JSONVariationDetail`
+   when the client has it (type assertion; `LDClient` does not declare it),
+   recording the reason and removing `shadowConfiguration` before the served
+   variation (A) runs. After A and its judges succeed, `selectShadowTasks` picks
+   the slot (rule id or `fallthrough`), drops expired, unsampled, invalid and
+   unroutable entries, and builds `ShadowTask`s with A's `runId` and variation
+   key. With `SkipShadows` they go on `ProviderResponse.ShadowTasks` / the done
+   event's `ShadowTasks`; otherwise `startShadow` runs each on
+   `context.WithoutCancel`, tracked in `shadowsRunning` and cancelled by
+   `Shutdown` through `bridge.OnShutdown`. `runShadow` (background and
+   `RunShadow`) runs B through core `Invoke` with a fixed `Variation`,
+   `ExistingClient`, `NoUsage`, `NoFlagEvent`, `LogJudgeErrors`,
+   `ShadowEvents`, the shadow track data and span attributes, and
+   `WrapHandler` = `withDeadline`, so the timeout covers only B's handler and
+   is tracked once. A shadow's own run has a `Variation`, so it never runs
+   shadows. Preparing shadows never fails A (panics recovered and logged).
+   Sampling is `sha1("<id>.<canonical key>")[:15] / 0xFFFFFFFFFFFFFFF`
+   (`inShadowSample`). `bridge.WaitShadows` lets other packages' tests wait.
 
 ### Content capture
 

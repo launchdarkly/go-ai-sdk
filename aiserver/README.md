@@ -205,6 +205,7 @@ if errors.Is(err, aiserver.ErrConfigDisabled) {
 | `CreateHandler(ProvidesFor, invoke, stream, ContentCapture) *ProviderHandler` | Build a custom handler |
 | `Configure(SDKOptions) error` | Set the process-wide content-capture default |
 | `RunJudge` | Run a deferred judge task (`ProviderResponse.JudgeTasks`) on your own goroutine |
+| `RunShadow(ctx, ShadowTask, handlers) (*ShadowResult, error)` | Run and track a deferred shadow request (`ProviderResponse.ShadowTasks`) on your own goroutine |
 | `InitClient` / `InitWithClient` / `GetClient` / `Shutdown` | Lifecycle |
 | `ParseTemplate` | Utilities |
 
@@ -214,7 +215,7 @@ Stream events carry an `EventType` (`EventChunk`, `EventDone`, `EventNodeStart`,
 `EventNodeDone`, `EventHandoff`), and `ProviderResponse.Text()` returns the
 response as text whether it is a string or parsed structured output.
 
-`ConfigArgs{Key, Handlers, ToolHandlers, Registry, SkipJudges}`. With
+`ConfigArgs{Key, Handlers, ToolHandlers, Registry, SkipJudges, SkipShadows, ShadowTimeout}`. With
 `SkipJudges`, `Invoke` returns `JudgeTasks` (JSON-serialisable) instead of
 `JudgeResults`. A judge whose own AI Config cannot be resolved (missing, or
 turned off) is skipped and logged, so it never fails a call whose answer is
@@ -222,12 +223,93 @@ already produced; a judge's provider failure is returned. A judge always
 returns `{score, reasoning}`, so a judge config's own `outputFormat` is
 dropped with a warning.
 
+## Shadow requests
+
+A shadow request runs a candidate variation on real traffic without serving it. LaunchDarkly
+attaches shadow requests to a targeting rule or the fallthrough, and `Config` runs them: when the
+context matches a rule or the fallthrough that has shadows, each sampled shadow runs the same
+input, history and variables on its own variation in the background, once the served call and its
+judges succeed. Nothing else is needed at the call site. Its response is discarded. A shadow sends
+the same events a plain `Invoke` of that variation sends, but on `$ld:ai-shadow:*` keys instead of
+`$ld:ai:*`, so nothing that reads AI events counts shadow traffic unless it reads those keys on
+purpose. The shadow's events carry the config's `configKey`, the shadow variation's
+`variationKey`, the served call's `runId` (so you can compare the two runs on the same input) and
+five shadow fields: `isShadow: true`, `primaryVariationKey` (the served variation's key),
+`shadowRequestId`, `ownerKind` and `ownerId`. A shadow never delays or changes the served
+response, and its failures are only tracked.
+
+| Event the served call sends | The same event from a shadow |
+| --- | --- |
+| `$ld:ai:<rest>`, for example `$ld:ai:tokens:input` or `$ld:ai:judge:relevance` | `$ld:ai-shadow:<rest>` |
+| Any other key, such as a judge's custom metric key `my-relevance` | `$ld:ai-shadow:my-relevance` |
+| A key already under `$ld:ai-shadow:` | Unchanged |
+
+This covers the shadow's generation, duration and token events, each of its judges' own model
+calls, and their scores, on the background path and through `RunShadow`, including a timeout or
+a failed handler. The served call's events, its judges' events, and usage events keep their usual
+keys. The shadow's root span carries `launchdarkly.is_shadow`, `launchdarkly.shadow.request.id`
+and `launchdarkly.shadow.primary.variation.key`, and no `feature_flag` event.
+
+```go
+// Shadows run in the background by default.
+resp, err := aiserver.Config(aiserver.ConfigArgs{
+	Key:      "my-ai-config",
+	Handlers: []*aiserver.ProviderHandler{openai, anthropic},
+}).Invoke(ctx, "Summarize this document", userCtx)
+
+// Or take them as tasks and run them from your own worker.
+resp, err = aiserver.Config(aiserver.ConfigArgs{Key: "my-ai-config", Handlers: handlers, SkipShadows: true}).
+	Invoke(ctx, "Summarize this document", userCtx)
+for _, task := range resp.ShadowTasks {
+	queue <- task // a ShadowTask survives encoding/json
+}
+result, err := aiserver.RunShadow(ctx, <-queue, handlers) // shadow failures are on result.Error
+```
+
+| Option | Meaning |
+| --- | --- |
+| `ShadowTimeout` | How long each shadow's handler may run before it is tracked as an error with `Error: "timeout"`. Zero means 30 seconds; a negative value makes `Invoke` and `Stream` return an error. |
+| `SkipShadows` | Run shadows yourself. `Invoke` returns a `ShadowTask` per sampled shadow in `ProviderResponse.ShadowTasks`, and `Stream` puts them on its done event's `ShadowTasks`; both are empty when no shadow was sampled, and nothing runs in the background. A `ShadowTask` survives `encoding/json`, including unmodeled variation fields, and carries the caller's conversation id. |
+
+`RunShadow` runs and tracks one task under exactly the task's conversation id, then runs the
+shadow's judges. It reports `client.runShadow`. It uses the client already set up and never
+starts one. It never fails because of the shadow: every failure (a failed or panicking handler,
+the timeout, no handler for the shadow's provider, a done `ctx`, no client after `Shutdown`) is on
+`ShadowResult.Error`, which is never empty then, with a nil error. The returned error is reserved
+for a task that cannot run at all, such as a zero `ShadowTask`.
+
+Background shadows run in their own goroutine, detached from the caller's cancellation, and each
+one ends at its timeout. `Shutdown` cancels any that are still running, and a cancelled shadow
+records nothing. A shadow always runs as a plain invoke, even when the served call streamed, with
+no tools. Pass handlers for every provider your shadow variations use, since a shadow with no
+matching handler is skipped and logged at debug level.
+
+When a shadow variation has judges attached, they score the shadow's response after it succeeds,
+the same way they score the served variation's, with each judge's own sampling rate. Their metric
+events are on the judge's key mapped into `$ld:ai-shadow:` and carry the shadow's track data, so
+the scores show under the shadow variation and never mix into the served variation's results.
+The scores are also on `ShadowResult.JudgeResults`, which is nil unless at least one judge scored.
+The shadow's timeout covers only its own handler, a judge that fails or panics is logged and
+skipped without setting `Error`, and `SkipJudges` applies only to the served variation.
+
+Shadows need a client with `JSONVariationDetail`, which `*ld.LDClient` has: `Config` evaluates
+the flag with it to find the matched rule. With any other client the served call still runs and no
+shadow does. `shadowConfiguration` is removed from the served variation before its handler runs.
+
+Shadows see your variables as JSON values. Each task copies them through `encoding/json`, so a
+shadow shares no map with the caller, and a background shadow and a queued one see the same
+values. A number arrives as a `float64`, except a whole number beyond ±2^53, which arrives as an
+`int64` (a `uint64` above that range) with its exact value. `ShadowTask.Variables` is a
+`ShadowVariables`, which decodes this way from JSON. A struct or a typed map such as
+`map[string]string` becomes a `map[string]any`, and a `time.Time` becomes a string, so in those
+cases a shadow can render a prompt slightly differently from the served call.
+
+The former `experimental/shadowrequests` package is deprecated and kept until the next major
+release as thin wrappers over these names.
+
 ## Development
 
 ```bash
 go test -race ./...
 go vet ./...
 ```
-
-Experimental features (shadow requests) live in
-[`experimental/shadowrequests`](../experimental/shadowrequests).

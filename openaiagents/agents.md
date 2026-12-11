@@ -31,7 +31,7 @@ const PackageName, PackageVersion, SpanName
 var ErrMaxTurns, ErrToolNotOffered, ErrNoRoot, ErrNilGraph error
 type Options struct{ Client *openai.Client; APIKey string; CaptureContent aiserver.ContentCapture; MaxTurns int }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; Variables; Handler Options }
 func OpenAIAgents(ctx, configKey, userInput string, userCtx ldcontext.Context, *InvokeOptions) (aiserver.ProviderResponse, error)
 func OpenAIGraph(key string, options aiserver.GraphOptions, handler Options) (*aiserver.AgentGraph, error)
 type NativeGraphOptions struct{ ToolHandlers; Context ldcontext.Context; Handler Options }

@@ -103,8 +103,11 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	Variables   map[string]any
+	Handler     Options
 }
 
 // ClaudeMessages invokes configKey through a fresh Anthropic messages handler.
@@ -121,6 +124,7 @@ func ClaudeMessages(ctx context.Context, configKey, userInput string, userCtx ld
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 

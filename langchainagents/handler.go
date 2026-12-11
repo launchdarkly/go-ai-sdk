@@ -98,6 +98,9 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
 	// Variables are passed to Invoke, not to Config.
 	Variables map[string]any
 	// Handler configures the handler the wrapper builds.
@@ -114,6 +117,7 @@ func LangChainAgents(ctx context.Context, configKey, userInput string, userCtx l
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{newHandler(opts.Handler)},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 

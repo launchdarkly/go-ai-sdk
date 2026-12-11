@@ -25,7 +25,7 @@ const PackageName, PackageVersion, SpanName
 var ErrMaxSteps error
 type Options struct{ Client *openai.Client; APIKey string; MaxRetries *int; CaptureContent aiserver.ContentCapture }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; Variables; Handler Options }
 func OpenAIMessages(ctx, configKey, userInput string, userCtx ldcontext.Context, *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
 

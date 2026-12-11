@@ -105,6 +105,9 @@ type InvokeOptions struct {
 	Registry *aiserver.Registry
 	// SkipJudges returns judge tasks instead of running judges.
 	SkipJudges bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
 	// Variables are forwarded to Invoke, not to the config.
 	Variables map[string]any
 	// Handler configures the handler built for this call.
@@ -121,6 +124,7 @@ func ClaudeAgents(ctx context.Context, configKey, userInput string, userCtx ldco
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{newHandler(opts.Handler)},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 

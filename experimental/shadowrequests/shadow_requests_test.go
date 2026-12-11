@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"log/slog"
 	"math"
@@ -25,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
@@ -243,7 +243,7 @@ func installClient(t *testing.T, c aiserver.LDClient) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		running.Wait()
+		bridge.WaitShadows()
 		_ = aiserver.Shutdown(ctx)
 	})
 }
@@ -271,7 +271,7 @@ func invokeAndWait(t *testing.T, s *ShadowAIConfig, opts ...aiserver.CallOption)
 	if err != nil {
 		t.Fatal(err)
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	return resp
 }
 
@@ -293,27 +293,6 @@ func withoutRunID(events []trackedEvent) []trackedEvent {
 	return out
 }
 
-func TestConfigNeverCallsDetailOrRunsShadows(t *testing.T) {
-	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
-	p := newPair()
-	cfg := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()})
-	if _, err := cfg.Invoke(context.Background(), "hello", shadowUser); err != nil {
-		t.Fatal(err)
-	}
-	for _, err := range cfg.Stream(context.Background(), "hello", shadowUser) {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	running.Wait()
-	if f.detailCalls != 0 || f.variationCalls != 2 {
-		t.Fatalf("detail %d, variation %d", f.detailCalls, f.variationCalls)
-	}
-	if p.a.count() != 1 || p.a.streams != 1 || p.b.count() != 0 || len(f.events(true)) != 0 {
-		t.Fatalf("served %d/%d, shadow %d, shadow events %d", p.a.count(), p.a.streams, p.b.count(), len(f.events(true)))
-	}
-}
-
 func TestShadowOptionsAreConfigArgsPlusTwo(t *testing.T) {
 	var names []string
 	for f := range reflect.TypeFor[ShadowOptions]().Fields() {
@@ -327,16 +306,22 @@ func TestShadowOptionsAreConfigArgsPlusTwo(t *testing.T) {
 	}
 }
 
-func TestPrimaryMatchesPlainConfig(t *testing.T) {
+// The deprecated wrapper and core Config emit identical events, the
+// shadow's included, for the same payload.
+func TestWrapperMatchesCoreConfig(t *testing.T) {
 	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	p := newPair()
 	plain, err := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", shadowUser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plainEvents := f.events(false)
+	bridge.WaitShadows()
+	plainEvents, plainShadow := f.events(false), f.events(true)
 	shadowed := invokeAndWait(t, mustShadow(t, p.handlers(), ShadowOptions{}))
-	shadowedEvents := f.events(false)[len(plainEvents):]
+	shadowedEvents, shadowedShadow := f.events(false)[len(plainEvents):], f.events(true)[len(plainShadow):]
+	if len(plainShadow) == 0 || !reflect.DeepEqual(withoutRunID(plainShadow), withoutRunID(shadowedShadow)) {
+		t.Fatalf("shadow events differ:\n%v\n%v", plainShadow, shadowedShadow)
+	}
 	if plain.Response != shadowed.Response || plain.Usage != shadowed.Usage {
 		t.Fatalf("plain %+v, shadowed %+v", plain, shadowed)
 	}
@@ -347,7 +332,7 @@ func TestPrimaryMatchesPlainConfig(t *testing.T) {
 	if !reflect.DeepEqual(withoutRunID(plainEvents), withoutRunID(shadowedEvents)) {
 		t.Fatalf("events differ:\n%v\n%v", plainEvents, shadowedEvents)
 	}
-	if p.b.count() != 1 {
+	if p.b.count() != 2 {
 		t.Fatalf("shadow ran %d times", p.b.count())
 	}
 }
@@ -374,7 +359,7 @@ func TestPrimaryFailureStartsNoShadows(t *testing.T) {
 	for _, err := range s.Stream(context.Background(), "hello", shadowUser) {
 		_ = err
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	if p.b.count() != 0 {
 		t.Fatal("a shadow ran after the served call failed")
 	}
@@ -521,56 +506,6 @@ func TestNoMatchingHandlerIsSkippedAndLogged(t *testing.T) {
 	}
 }
 
-func TestSamplingIsSticky(t *testing.T) {
-	for i := range 100 {
-		c := ldcontext.New(fmt.Sprint("u", i))
-		first := inSample("s1", c, 0.5)
-		for range 5 {
-			if inSample("s1", c, 0.5) != first {
-				t.Fatal("sampling is not sticky")
-			}
-		}
-	}
-}
-
-func TestSamplingHonorsTheRate(t *testing.T) {
-	in := 0
-	for i := range 10000 {
-		if inSample("shadow-1", ldcontext.New(fmt.Sprint("user-", i)), 0.2) {
-			in++
-		}
-	}
-	if in < 1800 || in > 2200 {
-		t.Fatalf("%d of 10000 sampled at 0.2", in)
-	}
-}
-
-func TestSamplingEdges(t *testing.T) {
-	for i := range 200 {
-		c := ldcontext.New(fmt.Sprint("u", i))
-		if !inSample("s", c, 1) || inSample("s", c, 0) {
-			t.Fatal("rate 1 must run every context and rate 0 none")
-		}
-	}
-}
-
-func TestSamplingBucketMatchesTheOtherSDKs(t *testing.T) {
-	user := ldcontext.New("u1")
-	if !inSample("s1", user, 0.7312) || inSample("s1", user, 0.7311) {
-		t.Fatal("s1/u1 bucket must be 0.7311362")
-	}
-	org := ldcontext.NewWithKind("org", "acme")
-	if !inSample("shadow-1", org, 0.399) || inSample("shadow-1", org, 0.3989) {
-		t.Fatal("shadow-1/org:acme bucket must be 0.3989622")
-	}
-}
-
-func TestContextWithoutKeyIsNotSampled(t *testing.T) {
-	if inSample("s1", ldcontext.Context{}, 1) || inSample("s1", ldcontext.New(""), 1) {
-		t.Fatal("a context with no usable key must not be sampled")
-	}
-}
-
 func TestStreamRunsTheShadowAsAPlainInvokeAfterDone(t *testing.T) {
 	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	p := newPair()
@@ -581,7 +516,7 @@ func TestStreamRunsTheShadowAsAPlainInvokeAfterDone(t *testing.T) {
 		}
 		types = append(types, ev.Type)
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	if !slices.Equal(types, []aiserver.EventType{aiserver.EventChunk, aiserver.EventDone}) {
 		t.Fatalf("events %v", types)
 	}
@@ -609,7 +544,7 @@ func TestStreamMatchesPlainConfigStream(t *testing.T) {
 	plain := collect(aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Stream(context.Background(), "hello", shadowUser))
 	plainEvents := f.events(false)
 	shadowed := collect(mustShadow(t, p.handlers(), ShadowOptions{}).Stream(context.Background(), "hello", shadowUser))
-	running.Wait()
+	bridge.WaitShadows()
 	if !reflect.DeepEqual(plain, shadowed) {
 		t.Fatalf("stream differs: %v vs %v", plain, shadowed)
 	}
@@ -707,9 +642,15 @@ func TestTimeoutMustBePositive(t *testing.T) {
 	if _, err := ShadowConfig(aiserver.ConfigArgs{Key: "cfg"}, ShadowOptions{Timeout: -time.Second}); err == nil {
 		t.Fatal("a negative timeout must fail")
 	}
-	s, err := ShadowConfig(aiserver.ConfigArgs{Key: "cfg"}, ShadowOptions{})
-	if err != nil || s.opts.Timeout != 30*time.Second {
-		t.Fatalf("default timeout %v, %v", s.opts.Timeout, err)
+	if _, err := ShadowConfig(aiserver.ConfigArgs{Key: "cfg"}, ShadowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDefaultTimeoutIsThirtySeconds(t *testing.T) {
+	_, task := deferredTask(t, newPair(), ShadowOptions{})
+	if task.Timeout != 30*time.Second {
+		t.Fatalf("default timeout %v", task.Timeout)
 	}
 }
 
@@ -738,19 +679,6 @@ func TestTimeoutIsTrackedOnce(t *testing.T) {
 	}
 }
 
-func TestTimeoutIsReportedWhenTheHandlerStopsAtTheDeadline(t *testing.T) {
-	stopsAtDeadline := &aiserver.ProviderHandler{Invoke: func(ctx context.Context, _ aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
-		<-ctx.Done()
-		return aiserver.HandlerResult{}, ctx.Err()
-	}}
-	h := withDeadline(stopsAtDeadline, time.Microsecond)
-	for i := 0; i < 2000; i++ {
-		if _, err := h.Invoke(context.Background(), aiserver.HandlerRequest{}); !errors.Is(err, errShadowTimeout) {
-			t.Fatalf("run %d: got %v, want the shadow timeout", i, err)
-		}
-	}
-}
-
 func TestHandlerTimeoutErrorIsAnOrdinaryFailure(t *testing.T) {
 	p := newPair()
 	p.b.err = context.DeadlineExceeded
@@ -761,10 +689,10 @@ func TestHandlerTimeoutErrorIsAnOrdinaryFailure(t *testing.T) {
 	}
 }
 
-func TestReportsOnlyShadowConfigUsage(t *testing.T) {
+func TestReportsOnlyTheCoreUsage(t *testing.T) {
 	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	invokeAndWait(t, mustShadow(t, newPair().handlers(), ShadowOptions{}))
-	if got := f.usage(); !slices.Equal(got, []string{"experimental.shadowConfig"}) {
+	if got := f.usage(); !slices.Equal(got, []string{"client.config.invoke"}) {
 		t.Fatalf("usage %v", got)
 	}
 }
@@ -773,7 +701,7 @@ func TestRunShadowReportsUsage(t *testing.T) {
 	p := newPair()
 	f, task := deferredTask(t, p, ShadowOptions{})
 	RunShadow(context.Background(), task, p.handlers())
-	if got := f.usage(); !slices.Equal(got, []string{"experimental.shadowConfig", "experimental.runShadow"}) {
+	if got := f.usage(); !slices.Equal(got, []string{"client.config.invoke", "client.runShadow"}) {
 		t.Fatalf("usage %v", got)
 	}
 }
@@ -849,7 +777,7 @@ func TestTaskSurvivesJSONAndMatchesBackgroundMode(t *testing.T) {
 	deferred := f.events(true)
 
 	// InitWithClient keeps an installed client, so switch clients through Shutdown.
-	running.Wait()
+	bridge.WaitShadows()
 	_ = aiserver.Shutdown(context.Background())
 	f2 := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	invokeAndWait(t, mustShadow(t, p.handlers(), ShadowOptions{}))
@@ -991,7 +919,7 @@ func TestShutdownCancelsRunningShadows(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shutdown did not cancel the running shadow")
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	if ev := f.events(true); len(ev) != 0 {
 		t.Fatalf("a cancelled shadow recorded %v", ev)
 	}
@@ -1078,7 +1006,7 @@ func TestStreamShadowKeepsTheConversationID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	if got := spanConversations(rec); !slices.Equal(got, []string{"conv-1"}) {
 		t.Fatalf("conversation ids %v", got)
 	}
@@ -1210,7 +1138,7 @@ func TestShadowVariablesAreDetachedFromTheCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile["name"] = "b"
-	running.Wait()
+	bridge.WaitShadows()
 	for _, got := range []any{tasks[0].Variables["profile"], p.b.last().Variables["profile"]} {
 		m, ok := got.(map[string]any)
 		if !ok || m["name"] != "a" {
@@ -1314,16 +1242,6 @@ func TestDeferredTaskKeepsUnmodeledVariationFields(t *testing.T) {
 	}
 }
 
-func TestSamplingRateOfOneOrMoreAlwaysRuns(t *testing.T) {
-	for _, rate := range []float64{1, 1.5} {
-		for i := 0; i < 1000; i++ {
-			if !inSample("shadow-1", ldcontext.New(fmt.Sprintf("u%d", i)), rate) {
-				t.Fatalf("rate %v skipped u%d", rate, i)
-			}
-		}
-	}
-}
-
 func TestErrorWithoutAMessageIsNeverEmpty(t *testing.T) {
 	p := newPair()
 	_, task := deferredTask(t, p, ShadowOptions{})
@@ -1345,7 +1263,7 @@ func TestFailedOrAbandonedServedCallHandsOverNoTask(t *testing.T) {
 	if _, err := s.Invoke(context.Background(), "hello", shadowUser); err == nil {
 		t.Fatal("the served call should fail")
 	}
-	running.Wait()
+	bridge.WaitShadows()
 	if len(tasks) != 0 || p.b.count() != 0 {
 		t.Fatalf("tasks %d, shadow calls %d", len(tasks), p.b.count())
 	}
