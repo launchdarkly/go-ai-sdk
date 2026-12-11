@@ -335,8 +335,40 @@ func TestGeminiStreamedTextSignatureOrderings(t *testing.T) {
 		})
 	}
 
+	// Parts that arrive together in one chunk stay separate, as in an invoke.
+	sig2 := base64.StdEncoding.EncodeToString([]byte("sig-2"))
+	for name, tc := range map[string]struct {
+		parts string
+		want  []ContentPart
+	}{
+		"signed then unsigned": {`{"text":"Hello","thoughtSignature":"` + sig + `"},{"text":" there"}`,
+			[]ContentPart{TextContent{Text: "Hello", Signature: geminiSignature}, TextContent{Text: " there"}}},
+		"text then signature": {`{"text":"Hello"},{"text":"","thoughtSignature":"` + sig2 + `"}`,
+			[]ContentPart{TextContent{Text: "Hello"}, TextContent{Signature: "sig-2"}}},
+	} {
+		t.Run("one chunk, "+name, func(t *testing.T) {
+			_, url := newFake(t, "application/json", geminiReply(tc.parts, "STOP"))
+			resp, err := newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c := resp.Choices[0]; !reflect.DeepEqual(c.Parts, tc.want) {
+				t.Fatalf("invoke parts = %+v", c.Parts)
+			}
+			_, url = newFake(t, "text/event-stream", chunk(tc.parts)+end)
+			resp, err = newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")},
+				WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c := resp.Choices[0]; !reflect.DeepEqual(c.Parts, tc.want) {
+				t.Errorf("stream parts = %+v, want the invoke's %+v", c.Parts, tc.want)
+			}
+		})
+	}
+
 	// Two different signatures are two parts, as an invoke returns them.
-	body := chunk(`{"text":"Hel","thoughtSignature":"`+sig+`"}`) + chunk(`{"text":"lo","thoughtSignature":"`+base64.StdEncoding.EncodeToString([]byte("sig-2"))+`"}`) + end
+	body := chunk(`{"text":"Hel","thoughtSignature":"`+sig+`"}`) + chunk(`{"text":"lo","thoughtSignature":"`+sig2+`"}`) + end
 	_, url = newFake(t, "text/event-stream", body)
 	resp, err = newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")},
 		WithStreamingFunc(func(context.Context, []byte) error { return nil }))

@@ -304,7 +304,7 @@ func geminiWireID(id string) string {
 // joined, function calls kept in order, and the last usage and finish
 // reason win. A signature that arrives on a text chunk, or on a chunk of its
 // own after the text, stays on the joined part, so the part matches the one
-// an invoke returns.
+// an invoke returns. Parts that arrive together in one chunk stay separate.
 type geminiStream struct {
 	parts  []*genai.Part
 	usage  *genai.GenerateContentResponseUsageMetadata
@@ -329,6 +329,9 @@ func (s *geminiStream) add(chunk *genai.GenerateContentResponse) string {
 		return ""
 	}
 	var delta strings.Builder
+	// Parts within one chunk are whole parts, as in an invoke; only the
+	// chunk's first part can continue the last part of the chunk before.
+	first := true
 	for _, p := range c.Content.Parts {
 		if p == nil {
 			continue
@@ -336,7 +339,9 @@ func (s *geminiStream) add(chunk *genai.GenerateContentResponse) string {
 		if p.Text != "" && !p.Thought {
 			delta.WriteString(p.Text)
 		}
-		if s.extendText(p) {
+		cont := first && s.extendText(p)
+		first = false
+		if cont {
 			continue
 		}
 		cp := *p
