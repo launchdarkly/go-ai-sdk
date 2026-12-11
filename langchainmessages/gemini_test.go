@@ -17,7 +17,8 @@ import (
 )
 
 // geminiServer answers each request with the next reply, as one SSE event on
-// a stream request, and records the request paths and bodies.
+// a stream request (a reply that starts with "data: " is sent as is, so it
+// can hold several events), and records the request paths and bodies.
 type geminiServer struct {
 	mu     sync.Mutex
 	paths  []string
@@ -44,7 +45,10 @@ func newGeminiServer(t *testing.T, replies ...string) *geminiServer {
 		g.mu.Unlock()
 		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, "data: "+strings.ReplaceAll(reply, "\n", "")+"\n\n")
+			if !strings.HasPrefix(reply, "data: ") {
+				reply = "data: " + strings.ReplaceAll(reply, "\n", "") + "\n\n"
+			}
+			_, _ = io.WriteString(w, reply)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -111,6 +115,48 @@ func TestGeminiStreamToolLoop(t *testing.T) {
 	}
 	if chat := spansByName(exp)["chat gemini-x"]; len(chat) != 2 || spanAttrs(chat[1])["gen_ai.provider.name"] != "gcp.gemini" {
 		t.Errorf("chat spans = %d", len(chat))
+	}
+}
+
+// A signed text part split across stream chunks, with the signature on the
+// first chunk or on a closing chunk of its own, is sent back on the next turn
+// of the tool loop as the one signed part the invoke path sends.
+func TestGeminiStreamedTextSignatureMatchesInvoke(t *testing.T) {
+	const call = `{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"c2lnLTI="}`
+	chunk := func(parts string) string {
+		return "data: " + `{"candidates":[{"content":{"role":"model","parts":[` + parts + `]}}]}` + "\n\n"
+	}
+	end := "data: " + `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}` + "\n\n"
+	final := `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}`
+	replayed := func(t *testing.T, stream bool, first string) string {
+		t.Helper()
+		g := newGeminiServer(t, first, final)
+		c := geminiCfg("gemini-x")
+		c.Tools = map[string]aiserver.Tool{"lookup": {Name: "lookup", Type: "function", Parameters: map[string]any{"type": "object"}}}
+		tools := map[string]aiserver.ToolHandler{"lookup": aiserver.ToolFunc(func(context.Context, map[string]any) (any, error) { return "result", nil })}
+		if out, err := run(t, must(newHandler(Options{})), aiserver.HandlerRequest{Config: c, UserInput: "q", ToolHandlers: tools}, stream); err != nil || !strings.HasSuffix(out, "done") {
+			t.Fatalf("output = %q, err = %v", out, err)
+		}
+		_, bodies := g.requests()
+		if len(bodies) != 2 {
+			t.Fatalf("requests = %d", len(bodies))
+		}
+		got, _ := json.Marshal(bodies[1]["contents"].([]any)[1])
+		return string(got)
+	}
+	want := replayed(t, false, `{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello","thoughtSignature":"c2lnLTE="},`+call+`]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}`)
+	if want != `{"parts":[{"text":"Hello","thoughtSignature":"c2lnLTE="},{"functionCall":{"name":"lookup"},"thoughtSignature":"c2lnLTI="}],"role":"model"}` {
+		t.Fatalf("invoke model turn sent back = %s", want)
+	}
+	for name, first := range map[string]string{
+		"signature on the first chunk": chunk(`{"text":"Hel","thoughtSignature":"c2lnLTE="}`) + chunk(`{"text":"lo"}`) + chunk(call) + end,
+		"trailing signature chunk":     chunk(`{"text":"Hel"}`) + chunk(`{"text":"lo"}`) + chunk(`{"text":"","thoughtSignature":"c2lnLTE="}`) + chunk(call) + end,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := replayed(t, true, first); got != want {
+				t.Errorf("stream model turn sent back = %s\nwant the invoke's %s", got, want)
+			}
+		})
 	}
 }
 

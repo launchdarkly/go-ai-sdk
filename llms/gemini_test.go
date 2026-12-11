@@ -288,6 +288,66 @@ func TestGeminiTextSignatures(t *testing.T) {
 	}
 }
 
+// A signed text part can arrive split across stream chunks with the
+// signature on the first chunk, or as text followed by a chunk holding only
+// the signature. Either way the stream builds the one signed part an invoke
+// returns, and the turn is sent back the same way.
+func TestGeminiStreamedTextSignatureOrderings(t *testing.T) {
+	sig := base64.StdEncoding.EncodeToString([]byte(geminiSignature))
+	want := []ContentPart{TextContent{Text: "Hello", Signature: geminiSignature}}
+	chunk := func(part string) string {
+		return "data: " + `{"candidates":[{"content":{"role":"model","parts":[` + part + `]}}]}` + "\n\n"
+	}
+	end := "data: " + `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}]}` + "\n\n"
+
+	_, url := newFake(t, "application/json", geminiReply(`{"text":"Hello","thoughtSignature":"`+sig+`"}`, "STOP"))
+	resp, err := newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := resp.Choices[0]; !reflect.DeepEqual(c.Parts, want) {
+		t.Fatalf("invoke parts = %+v", c.Parts)
+	}
+	for name, body := range map[string]string{
+		"signature on the first chunk": chunk(`{"text":"Hel","thoughtSignature":"`+sig+`"}`) + chunk(`{"text":"lo"}`) + end,
+		"trailing signature chunk":     chunk(`{"text":"Hel"}`) + chunk(`{"text":"lo"}`) + chunk(`{"text":"","thoughtSignature":"`+sig+`"}`) + end,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, url := newFake(t, "text/event-stream", body)
+			resp, err := newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")},
+				WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := resp.Choices[0]
+			if c.Content != "Hello" || !reflect.DeepEqual(c.Parts, want) {
+				t.Fatalf("stream parts = %+v, want the invoke's %+v", c.Parts, want)
+			}
+			f, url := newFake(t, "application/json", geminiReply(`{"text":"ok"}`, "STOP"))
+			history := []MessageContent{textParts(ChatMessageTypeHuman, "hi"), {Role: ChatMessageTypeAI, Parts: c.Parts}, textParts(ChatMessageTypeHuman, "more")}
+			if _, err := newTestGemini(t, url, nil).GenerateContent(bg, history); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := json.Marshal(f.bodies[0]["contents"].([]any)[1])
+			if string(got) != `{"parts":[{"text":"Hello","thoughtSignature":"`+sig+`"}],"role":"model"}` {
+				t.Errorf("model turn sent back = %s", got)
+			}
+		})
+	}
+
+	// Two different signatures are two parts, as an invoke returns them.
+	body := chunk(`{"text":"Hel","thoughtSignature":"`+sig+`"}`) + chunk(`{"text":"lo","thoughtSignature":"`+base64.StdEncoding.EncodeToString([]byte("sig-2"))+`"}`) + end
+	_, url = newFake(t, "text/event-stream", body)
+	resp, err = newTestGemini(t, url, nil).GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "hi")},
+		WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := resp.Choices[0]; !reflect.DeepEqual(c.Parts, []ContentPart{TextContent{Text: "Hel", Signature: geminiSignature}, TextContent{Text: "lo", Signature: "sig-2"}}) {
+		t.Errorf("stream parts = %+v, want two signed parts", c.Parts)
+	}
+}
+
 // A thought summary carries no text into the reply, but its signature does.
 func TestGeminiThoughtSignature(t *testing.T) {
 	sig := base64.StdEncoding.EncodeToString([]byte(geminiSignature))

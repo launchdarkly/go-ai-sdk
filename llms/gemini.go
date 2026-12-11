@@ -1,12 +1,14 @@
 package llms
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -300,7 +302,9 @@ func geminiWireID(id string) string {
 
 // geminiStream folds streamed chunks into one response: text deltas are
 // joined, function calls kept in order, and the last usage and finish
-// reason win.
+// reason win. A signature that arrives on a text chunk, or on a chunk of its
+// own after the text, stays on the joined part, so the part matches the one
+// an invoke returns.
 type geminiStream struct {
 	parts  []*genai.Part
 	usage  *genai.GenerateContentResponseUsageMetadata
@@ -331,16 +335,39 @@ func (s *geminiStream) add(chunk *genai.GenerateContentResponse) string {
 		}
 		if p.Text != "" && !p.Thought {
 			delta.WriteString(p.Text)
-			if n := len(s.parts); n > 0 && s.parts[n-1].Text != "" && s.parts[n-1].FunctionCall == nil && !s.parts[n-1].Thought && s.parts[n-1].ThoughtSignature == nil {
-				s.parts[n-1].Text += p.Text
-				s.parts[n-1].ThoughtSignature = p.ThoughtSignature
-				continue
-			}
+		}
+		if s.extendText(p) {
+			continue
 		}
 		cp := *p
 		s.parts = append(s.parts, &cp)
 	}
 	return delta.String()
+}
+
+// extendText joins p onto the last part when both are plain text (p may be
+// a signature with no text) and they don't carry two different signatures.
+func (s *geminiStream) extendText(p *genai.Part) bool {
+	n := len(s.parts)
+	if n == 0 || !plainText(p) || !plainText(s.parts[n-1]) || s.parts[n-1].Text == "" {
+		return false
+	}
+	last := s.parts[n-1]
+	if len(last.ThoughtSignature) > 0 && len(p.ThoughtSignature) > 0 && !bytes.Equal(last.ThoughtSignature, p.ThoughtSignature) {
+		return false
+	}
+	last.Text += p.Text
+	if len(last.ThoughtSignature) == 0 {
+		last.ThoughtSignature = p.ThoughtSignature
+	}
+	return true
+}
+
+// plainText reports whether p holds nothing but text and a signature.
+func plainText(p *genai.Part) bool {
+	cp := *p
+	cp.Text, cp.ThoughtSignature = "", nil
+	return reflect.DeepEqual(cp, genai.Part{})
 }
 
 func (s *geminiStream) response() *genai.GenerateContentResponse {
