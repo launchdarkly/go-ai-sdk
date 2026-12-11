@@ -90,6 +90,43 @@ func TestBedrockRequest(t *testing.T) {
 	}
 }
 
+func TestBedrockNovaAliasesToolsAndHistory(t *testing.T) {
+	for _, tc := range []struct{ model, wireName string }{
+		{"us.amazon.nova-pro-v1:0", "get_slots_2"},
+		{"anthropic.claude", "get-slots"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			f, url := newFake(t, "application/json", strings.Replace(bedrockReply, `"name":"lookup"`, `"name":"`+tc.wireName+`"`, 1))
+			msgs := []MessageContent{
+				textParts(ChatMessageTypeHuman, "find slots"),
+				{Role: ChatMessageTypeAI, Parts: []ContentPart{ToolCall{ID: "previous", FunctionCall: &FunctionCall{Name: "get-slots", Arguments: "{}"}}}},
+				{Role: ChatMessageTypeTool, Parts: []ContentPart{ToolCallResponse{ToolCallID: "previous", Content: "available"}}},
+			}
+			resp, err := newTestBedrock(t, url, tc.model).GenerateContent(bg, msgs, WithTools([]Tool{
+				{Type: "function", Function: &FunctionDefinition{Name: "get-slots"}},
+				{Type: "function", Function: &FunctionDefinition{Name: "get_slots"}},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := f.bodies[0]
+			tools := b["toolConfig"].(map[string]any)["tools"].([]any)
+			for i, want := range []string{tc.wireName, "get_slots"} {
+				if got := tools[i].(map[string]any)["toolSpec"].(map[string]any)["name"]; got != want {
+					t.Errorf("tool %d name = %v, want %q", i, got, want)
+				}
+			}
+			history := b["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["toolUse"].(map[string]any)
+			if history["name"] != tc.wireName || history["toolUseId"] != "previous" {
+				t.Errorf("history = %v", history)
+			}
+			if got := resp.Choices[0].ToolCalls[0].FunctionCall.Name; got != "get-slots" {
+				t.Errorf("response tool name = %q, want original key", got)
+			}
+		})
+	}
+}
+
 func TestBedrockTopKOnlyForAnthropic(t *testing.T) {
 	f, url := newFake(t, "application/json", bedrockReply)
 	if _, err := newTestBedrock(t, url, "us.amazon.nova-pro-v1:0").GenerateContent(bg, []MessageContent{textParts(ChatMessageTypeHuman, "q")}, WithTopK(3)); err != nil {
