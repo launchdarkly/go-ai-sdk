@@ -58,6 +58,7 @@ func (m *Bedrock) GenerateContent(ctx context.Context, messages []MessageContent
 	if err != nil {
 		return nil, err
 	}
+	toolKeys := bedrockwire.AliasNovaTools(in)
 	if o.StreamingFunc == nil {
 		out, err := m.client.Converse(ctx, in)
 		if err != nil {
@@ -67,7 +68,7 @@ func (m *Bedrock) GenerateContent(ctx context.Context, messages []MessageContent
 		if msg == nil {
 			return nil, ErrEmptyResponse
 		}
-		return bedrockResponse(msg.Value, out.StopReason, out.Usage)
+		return bedrockResponse(bedrockwire.RenameToolUses(msg.Value, toolKeys), out.StopReason, out.Usage)
 	}
 	out, err := m.client.ConverseStream(ctx, &bedrockruntime.ConverseStreamInput{
 		ModelId: in.ModelId, Messages: in.Messages, System: in.System, InferenceConfig: in.InferenceConfig,
@@ -93,7 +94,7 @@ func (m *Bedrock) GenerateContent(ctx context.Context, messages []MessageContent
 	if err := stream.Err(); err != nil {
 		return nil, fmt.Errorf("llms: bedrock: %w", err)
 	}
-	return bedrockResponse(acc.message(), acc.stop, acc.usage)
+	return bedrockResponse(bedrockwire.RenameToolUses(acc.message(), toolKeys), acc.stop, acc.usage)
 }
 
 func (m *Bedrock) input(messages []MessageContent, o CallOptions) (*bedrockruntime.ConverseInput, error) {
