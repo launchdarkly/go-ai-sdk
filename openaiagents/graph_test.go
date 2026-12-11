@@ -448,34 +448,41 @@ func checkNativeGraphFlagEvent(t *testing.T, s sdktrace.ReadOnlySpan) {
 // Each node entry is its own run: its node-level events (generation,
 // duration, tokens and its tools' tool_call) carry a run id of their own,
 // while every $ld:ai:graph:* event keeps the graph's run id, the one on the
-// launchdarkly.graph span.
+// launchdarkly.graph span. Invoking the runner twice enters each node twice,
+// so there are four node run ids and two graph run ids.
 func TestToOpenAIAgentsNodeRunIDs(t *testing.T) {
 	ld := twoNode(nil)
 	installClient(t, ld)
 	exp := tracer(t)
-	_, c := fakeClient(t,
-		response("r1", callOutput("transfer_to_billing", "{}"), 3, 1, 1),
+	turn := []string{response("r1", callOutput("transfer_to_billing", "{}"), 3, 1, 1),
 		response("r2", callOutput("refund", `{"id":1}`), 4, 0, 2),
-		response("r3", textOutput("refunded"), 5, 0, 3))
+		response("r3", textOutput("refunded"), 5, 0, 3)}
+	_, c := fakeClient(t, slices.Concat(turn, turn)...)
 	var calls []string
-	if _, err := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{ToolHandlers: handlersFor(&calls), Context: user, Handler: Options{Client: c}})).Invoke(bg, "hello"); err != nil {
-		t.Fatal(err)
+	g := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{ToolHandlers: handlersFor(&calls), Context: user, Handler: Options{Client: c}}))
+	for range 2 {
+		if _, err := g.Invoke(bg, "hello"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	spans := spansByName(exp)[kitbase.GraphSpanName]
-	if len(spans) != 1 {
+	if len(spans) != 2 {
 		t.Fatalf("graph spans = %d", len(spans))
 	}
-	graphRunID := attrs(spans[0])["launchdarkly.run.id"]
-	if graphRunID == "" {
-		t.Fatal("graph span has no launchdarkly.run.id")
+	graphRunIDs := map[string]bool{}
+	for _, s := range spans {
+		graphRunIDs[attrs(s)["launchdarkly.run.id"]] = true
 	}
-	byNode := map[string]string{}
+	if len(graphRunIDs) != 2 || graphRunIDs[""] {
+		t.Fatalf("graph run ids = %v, want two distinct", graphRunIDs)
+	}
+	nodeOf := map[string]string{} // node run id -> configKey
 	for _, tc := range ld.tracks {
 		runID, _ := tc.data["runId"].(string)
 		switch {
 		case strings.HasPrefix(tc.event, "$ld:ai:graph:"):
-			if runID != graphRunID {
-				t.Errorf("%s runId = %q, want the graph's %q", tc.event, runID, graphRunID)
+			if !graphRunIDs[runID] {
+				t.Errorf("%s runId = %q, want a graph run id %v", tc.event, runID, graphRunIDs)
 			}
 		case strings.HasPrefix(tc.event, "$ld:ai:generation:"), strings.HasPrefix(tc.event, "$ld:ai:tokens:"),
 			strings.HasPrefix(tc.event, "$ld:ai:tool_call"), tc.event == "$ld:ai:duration:total":
@@ -483,19 +490,29 @@ func TestToOpenAIAgentsNodeRunIDs(t *testing.T) {
 			if tc.data["graphKey"] != "g" {
 				t.Errorf("%s graphKey = %v", tc.event, tc.data["graphKey"])
 			}
-			if runID == "" || runID == graphRunID {
+			if runID == "" || graphRunIDs[runID] {
 				t.Errorf("%s (%s) runId = %q, want a node run id", tc.event, key, runID)
 			}
-			if prev, ok := byNode[key]; ok && prev != runID {
-				t.Errorf("%s (%s) runId = %q, want the node's %q", tc.event, key, runID, prev)
+			if prev, ok := nodeOf[runID]; ok && prev != key {
+				t.Errorf("%s runId %q is used by %s and %s", tc.event, runID, prev, key)
 			}
-			byNode[key] = runID
+			nodeOf[runID] = key
 		}
 	}
-	if len(byNode) != 2 || byNode["triage"] == "" || byNode["billing"] == "" || byNode["triage"] == byNode["billing"] {
-		t.Errorf("node run ids = %v, want two distinct", byNode)
+	perNode := map[string]int{}
+	for _, key := range nodeOf {
+		perNode[key]++
 	}
-	if tc := ld.events("$ld:ai:tool_call"); len(tc) != 1 || tc[0].data["runId"] != byNode["billing"] {
-		t.Errorf("tool_call = %+v, want the billing entry's run id", tc)
+	if len(nodeOf) != 4 || perNode["triage"] != 2 || perNode["billing"] != 2 {
+		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
+	}
+	tc := ld.events("$ld:ai:tool_call")
+	if len(tc) != 2 || tc[0].data["runId"] == tc[1].data["runId"] {
+		t.Fatalf("tool_call = %+v, want one per billing entry", tc)
+	}
+	for _, c := range tc {
+		if id, _ := c.data["runId"].(string); nodeOf[id] != "billing" {
+			t.Errorf("tool_call runId = %q, want a billing entry's run id", id)
+		}
 	}
 }
