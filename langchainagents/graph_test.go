@@ -123,7 +123,7 @@ func handlersFor(calls *[]string) map[string]aiserver.ToolHandler {
 }
 
 func newRun(def *aiserver.GraphDefinition, opts NativeGraphOptions) *graphRun {
-	return &graphRun{g: must(ToLangGraph(def, &opts)), runID: "run", userCtx: opts.Context, tracking: opts.Context.IsDefined()}
+	return &graphRun{g: must(ToLangGraph(def, &opts)), userCtx: opts.Context, tracking: opts.Context.IsDefined()}
 }
 
 // topology: one StateGraph node per GraphNode, START → root,
@@ -679,7 +679,7 @@ func TestToLangGraphNodeSpansAndPayloads(t *testing.T) {
 		}
 	}
 	for _, c := range ld.events("$ld:ai:generation:success") {
-		if c.data["graphKey"] != "g" || c.data["runId"] != runID || c.data["variationKey"] != "v-"+c.data["modelName"].(string) || c.data["providerName"] != "OpenAI" {
+		if c.data["graphKey"] != "g" || c.data["runId"] == runID || c.data["variationKey"] != "v-"+c.data["modelName"].(string) || c.data["providerName"] != "OpenAI" {
 			t.Errorf("node data = %v", c.data)
 		}
 	}
@@ -757,5 +757,66 @@ func checkNativeGraphFlagEvent(t *testing.T, s sdktrace.ReadOnlySpan) {
 	}
 	if events != 1 {
 		t.Errorf("graph span feature_flag events = %d, want 1", events)
+	}
+}
+
+// Each node entry is its own run: its node-level events (generation,
+// duration, tokens and its tools' tool_call) carry a run id of their own,
+// while every $ld:ai:graph:* event keeps the graph's run id, the one on the
+// launchdarkly.graph span.
+func TestToLangGraphNodeRunIDs(t *testing.T) {
+	ld := twoNode()
+	exp := installClient(t, ld)
+	def := resolve("g")
+	ld.resetTracks()
+	var calls []string
+	fm := map[string]*fakeModel{
+		"triage":  {turns: []scripted{toolTurn("transfer_to_billing", nil)}},
+		"billing": {turns: []scripted{toolTurn("refund", map[string]any{"id": 1}), textTurn("refunded", 5, 2)}},
+	}
+	if _, err := must(ToLangGraph(def, &NativeGraphOptions{ToolHandlers: handlersFor(&calls), ModelFactory: models(fm), Context: user})).Invoke(bg, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	spans := spansByName(exp)[kitbase.GraphSpanName]
+	if len(spans) != 1 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	var graphRunID string
+	for _, kv := range spans[0].Attributes() {
+		if kv.Key == "launchdarkly.run.id" {
+			graphRunID = kv.Value.AsString()
+		}
+	}
+	if graphRunID == "" {
+		t.Fatal("graph span has no launchdarkly.run.id")
+	}
+	byNode := map[string]string{}
+	for _, tc := range ld.tracks {
+		runID, _ := tc.data["runId"].(string)
+		switch {
+		case strings.HasPrefix(tc.event, "$ld:ai:graph:"):
+			if runID != graphRunID {
+				t.Errorf("%s runId = %q, want the graph's %q", tc.event, runID, graphRunID)
+			}
+		case strings.HasPrefix(tc.event, "$ld:ai:generation:"), strings.HasPrefix(tc.event, "$ld:ai:tokens:"),
+			strings.HasPrefix(tc.event, "$ld:ai:tool_call"), tc.event == "$ld:ai:duration:total":
+			key, _ := tc.data["configKey"].(string)
+			if tc.data["graphKey"] != "g" {
+				t.Errorf("%s graphKey = %v", tc.event, tc.data["graphKey"])
+			}
+			if runID == "" || runID == graphRunID {
+				t.Errorf("%s (%s) runId = %q, want a node run id", tc.event, key, runID)
+			}
+			if prev, ok := byNode[key]; ok && prev != runID {
+				t.Errorf("%s (%s) runId = %q, want the node's %q", tc.event, key, runID, prev)
+			}
+			byNode[key] = runID
+		}
+	}
+	if len(byNode) != 2 || byNode["triage"] == "" || byNode["billing"] == "" || byNode["triage"] == byNode["billing"] {
+		t.Errorf("node run ids = %v, want two distinct", byNode)
+	}
+	if tc := ld.events("$ld:ai:tool_call"); len(tc) != 1 || tc[0].data["runId"] != byNode["billing"] {
+		t.Errorf("tool_call = %+v, want the billing entry's run id", tc)
 	}
 }

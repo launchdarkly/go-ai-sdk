@@ -68,18 +68,14 @@ func ToOpenAIAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) (*N
 
 // buildAgents makes one agent per reachable node, then wires a handoff for
 // each outgoing edge, so cycles need no build order. Instructions come from
-// each node's config with variables applied; tools are tracked for userCtx
-// when tracking is true.
-func (g *NativeGraph) buildAgents(ctx context.Context, variables map[string]any, runID string, tracking bool) (map[string]*agent, error) {
+// each node's config with variables applied. Tools are wrapped for tracking
+// on each entry into the node (agentStart), under that entry's run id.
+func (g *NativeGraph) buildAgents(ctx context.Context, variables map[string]any) (map[string]*agent, error) {
 	agents := map[string]*agent{}
 	var order []*aiserver.GraphNode
 	if _, err := g.def.Traverse(ctx, func(_ context.Context, n *aiserver.GraphNode, _ map[string]any) (any, error) {
-		handlers := g.opts.ToolHandlers
-		if tracking {
-			handlers = handlerkit.WrapToolHandlers(handlers, g.opts.Context, handlerkit.NodeTrackData(n, g.def.Key, runID))
-		}
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: variables}, aiserver.ModeAgent).System
-		a := newAgent(sanitizeName(n.Key), system, n.Config, handlers)
+		a := newAgent(sanitizeName(n.Key), system, n.Config, g.opts.ToolHandlers)
 		a.key = n.Key
 		agents[n.Key] = a
 		order = append(order, n)
@@ -117,9 +113,8 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
 	}
 	userCtx := g.opts.Context
-	runID := uuid.NewString()
 	graphTD := handlerkit.GraphTrackData(def)
-	graphTD.RunID = runID
+	graphTD.RunID = uuid.NewString()
 
 	// Nodes run the agent loop directly, not through a handler, so the run
 	// binds Handler.CaptureContent itself.
@@ -134,7 +129,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	handlerkit.SetLDSpanAttributesFor(span, spanTD, userCtx) // a node opens no root span, so the run's context identity goes here
 	start := time.Now()
 
-	n := &nativeRun{g: g, ctx: spanCtx, userCtx: userCtx, tracking: userCtx.IsDefined(), graphTD: graphTD, runID: runID}
+	n := &nativeRun{g: g, ctx: spanCtx, userCtx: userCtx, tracking: userCtx.IsDefined(), graphTD: graphTD}
 	defer func() { // node spans open in hooks, so a panic is caught here, not at handlerkit.StartHandlerRun
 		if p := recover(); p != nil {
 			if n.seg != nil {
@@ -175,9 +170,8 @@ type nativeRun struct {
 	g         *NativeGraph
 	ctx       context.Context // the graph span's; node spans start under it
 	userCtx   ldcontext.Context
-	tracking  bool // a run without a context tracks no events
-	graphTD   aiserver.TrackData
-	runID     string
+	tracking  bool               // a run without a context tracks no events
+	graphTD   aiserver.TrackData // carries the graph run id; each node entry mints its own
 	runner    *runner
 	rootTurns []aiserver.Message // the root's input, for its span's prompt content
 
@@ -188,7 +182,8 @@ type nativeRun struct {
 
 type segment struct {
 	a     *agent
-	from  *agent // nil for the root
+	from  *agent             // nil for the root
+	td    aiserver.TrackData // the node's track data under this entry's own run id
 	span  kitbase.Run
 	start time.Time
 	usage kitbase.SpanUsage
@@ -225,11 +220,19 @@ func (n *nativeRun) hooks() hooks {
 }
 
 // agentStart records a node's first entry ($ld:ai:graph:node, once per node)
-// and opens the node run.
+// and opens the node run. Each entry is its own model call, so it is tracked
+// as its own run: it mints a run id, and the node's tools are rewrapped so
+// their $ld:ai:tool_call events carry it. The runner calls tools only on its
+// own goroutine, after this hook, so the swap needs no lock.
 func (n *nativeRun) agentStart(a *agent) {
 	if !slices.Contains(n.path, a.key) {
 		n.path = append(n.path, a.key)
 		n.graphEvent("$ld:ai:graph:node", map[string]any{"nodeKey": a.key, "index": len(n.path) - 1}, 1)
+	}
+	def := n.g.def
+	td := handlerkit.NodeTrackData(def.GetNode(a.key), def.Key, uuid.NewString())
+	if n.tracking {
+		a.handlers = handlerkit.WrapToolHandlers(n.g.opts.ToolHandlers, n.userCtx, td)
 	}
 	p := handlerkit.Prompt{System: a.instructions}
 	if n.from == nil {
@@ -239,7 +242,7 @@ func (n *nativeRun) agentStart(a *agent) {
 		Tracer: PackageName, System: "openai", Operation: operation, RequestModel: a.model, NoRoot: true,
 	}, aiserver.HandlerRequest{}, p) // a node's spans nest under the graph span; its $ld:ai:graph:node event names it
 	n.runner.span = span
-	n.seg = &segment{a: a, from: n.from, span: span, start: time.Now()}
+	n.seg = &segment{a: a, from: n.from, td: td, span: span, start: time.Now()}
 }
 
 // endSegment ends the active node run: its span, its per-node events, and
@@ -250,8 +253,7 @@ func (n *nativeRun) endSegment(err error, output string) {
 		return
 	}
 	n.seg = nil
-	def := n.g.def
-	td := handlerkit.NodeTrackData(def.GetNode(s.a.key), def.Key, n.runID)
+	td := s.td
 	n.nodeEvent("$ld:ai:duration:total", td, float64(time.Since(s.start).Milliseconds()))
 	handoff := "$ld:ai:graph:handoff_success"
 	if err != nil {
@@ -275,7 +277,7 @@ func (n *nativeRun) endSegment(err error, output string) {
 // run builds the agents and runs the root; one run spans every handoff, so
 // the turn cap is the root node's (as in the JavaScript and Python adapters).
 func (g *NativeGraph) run(ctx context.Context, variables map[string]any, n *nativeRun, input string, history []aiserver.Message) (runResult, error) {
-	agents, err := g.buildAgents(ctx, variables, n.runID, n.tracking)
+	agents, err := g.buildAgents(ctx, variables)
 	if err != nil {
 		return runResult{}, err
 	}
