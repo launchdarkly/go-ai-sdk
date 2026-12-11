@@ -372,8 +372,9 @@ func (r *graphRun) agent(ctx context.Context, n *aiserver.GraphNode, cfg aiserve
 func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.ToolHandler, span kitbase.Run) ([]llms.Tool, toolExec) {
 	var defs []llms.Tool
 	fns := map[string]aiserver.ToolFunc{}
-	keys := make([]string, 0, len(n.Config.Tools))
-	for k := range n.Config.Tools {
+	offered := handlerkit.MergeSkillTools(n.Key, n.Config).Tools
+	keys := make([]string, 0, len(offered))
+	for k := range offered {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -387,7 +388,7 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 		default:
 			continue // a tool without a handler is not offered
 		}
-		t := n.Config.Tools[k]
+		t := offered[k]
 		defs = append(defs, langchainwire.FunctionTool(k, t.Description, t.Parameters))
 	}
 	handoffs := map[string]string{} // tool name → target node key
