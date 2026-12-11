@@ -87,8 +87,10 @@ are children of the graph span (no per-node root span) and per-node
 its target's node run ends: `$ld:ai:graph:handoff_success`, or `:handoff_failure` if it failed
 (`sourceKey` / `targetKey`). `$ld:ai:graph:duration:total` on every path; success adds
 `total_tokens` (> 0) and `invocation_success`, failure `invocation_failure`. `$ld:ai:graph:*`
-events carry the graph's `TrackData` (as `aiserver.Graph`). Function tools are wrapped with
-`handlerkit.WrapToolHandlers` for `$ld:ai:tool_call`. The `launchdarkly.graph` span has `launchdarkly.graph.key`,
+events carry the graph's `TrackData` (as `aiserver.Graph`). Each node run mints its own run id
+in `agentStart` (each node is its own model call and is counted as its own run): its per-node
+events carry it, and its function tools are rewrapped with `handlerkit.WrapToolHandlers` so
+their `$ld:ai:tool_call` carries it too. The `launchdarkly.graph` span has `launchdarkly.graph.key`,
 `launchdarkly.graph.path` and usage; it is ended on every path.
 
 ## OTel setup

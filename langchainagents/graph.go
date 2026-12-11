@@ -109,11 +109,11 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
 	}
 	r := &graphRun{
-		g: g, variables: co.Variables, runID: uuid.NewString(),
+		g: g, variables: co.Variables,
 		userCtx: g.opts.Context, tracking: g.opts.Context.IsDefined(),
 	}
 	r.graphTD = handlerkit.GraphTrackData(def)
-	r.graphTD.RunID = r.runID
+	r.graphTD.RunID = uuid.NewString()
 
 	// Nodes run without a handler, so the run binds the process default
 	// (Configure) itself, as an invocation.
@@ -152,10 +152,9 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 type graphRun struct {
 	g         *LangGraph
 	variables map[string]any
-	runID     string
 	userCtx   ldcontext.Context
 	tracking  bool
-	graphTD   aiserver.TrackData
+	graphTD   aiserver.TrackData // carries the graph run id; each node entry mints its own
 
 	path  []string
 	usage kitbase.SpanUsage
@@ -279,7 +278,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			return r.fail(fmt.Errorf("%w (%d)", ErrRecursionLimit, recursionLimit))
 		}
 		r.visit(n)
-		td := handlerkit.NodeTrackData(n, r.g.def.Key, r.runID)
+		// Each entry is its own model call, so it is tracked as its own run.
+		td := handlerkit.NodeTrackData(n, r.g.def.Key, uuid.NewString())
 		start := time.Now()
 		cfg := langchainwire.ModelConfig(n.Config)
 

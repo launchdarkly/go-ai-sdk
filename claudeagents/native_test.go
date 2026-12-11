@@ -391,7 +391,8 @@ func TestToClaudeAgentsChildFailure(t *testing.T) {
 }
 
 // Graph events use the graph's track data (configKey = graph key, the graph
-// variation) as aiserver.Graph does; node events use the node's.
+// variation) as aiserver.Graph does; node events use the node's, under the
+// node entry's own run id.
 func TestToClaudeAgentsPayloads(t *testing.T) {
 	e := setup(t, graphFlags(nil), toolResp("mcp__subagents__leaf", `{"input":"sub"}`), textResp("leaf", 1, 1), textResp("done", 1, 1))
 	if _, err := must(ToClaudeAgents(resolve(t), &AdapterOptions{Handler: e.opts})).Invoke(bg, "q"); err != nil {
@@ -409,7 +410,7 @@ func TestToClaudeAgentsPayloads(t *testing.T) {
 		}
 	}
 	for _, c := range e.ld.events("$ld:ai:generation:success") {
-		if c.Data["graphKey"] != "g" || c.Data["runId"] != runID || c.Data["modelName"] != "test-model" || c.Data["providerName"] != "Anthropic" || c.Data["variationKey"] != "v1" || c.Data["version"] != 2.0 {
+		if c.Data["graphKey"] != "g" || c.Data["runId"] == runID || c.Data["modelName"] != "test-model" || c.Data["providerName"] != "Anthropic" || c.Data["variationKey"] != "v1" || c.Data["version"] != 2.0 {
 			t.Errorf("node data = %v", c.Data)
 		}
 	}
@@ -483,4 +484,146 @@ func checkNativeGraphFlagEvent(t *testing.T, s sdktrace.ReadOnlySpan) {
 	if events != 1 {
 		t.Errorf("graph span feature_flag events = %d, want 1", events)
 	}
+}
+
+// Each node entry is its own run: its node-level events (generation,
+// duration, tokens and its tools' tool_call) carry a run id of their own,
+// while every $ld:ai:graph:* event keeps the graph's run id, the one on the
+// launchdarkly.graph span. Invoking the runner twice enters each node twice,
+// so there are four node run ids and two graph run ids.
+func TestToClaudeAgentsNodeRunIDs(t *testing.T) {
+	flags := graphFlags(nil)
+	flags["leaf"] = agentVariation("leaf inst", map[string]any{"tools": map[string]any{
+		"lookup": map[string]any{"name": "lookup", "type": "function", "parameters": map[string]any{"type": "object"}}}})
+	turn := []string{toolResp("mcp__subagents__leaf", `{"input":"find it"}`), toolResp("lookup", `{"id":"7"}`),
+		textResp("leaf found 7", 1, 1), textResp("done", 1, 1)}
+	e := setup(t, flags, slices.Concat(turn, turn)...)
+	tools := map[string]aiserver.ToolHandler{"lookup": aiserver.ToolFunc(func(context.Context, map[string]any) (any, error) { return "record 7", nil })}
+	g := must(ToClaudeAgents(resolve(t), &AdapterOptions{Handler: e.opts, ToolHandlers: tools}))
+	for range 2 {
+		if _, err := g.Invoke(bg, "q"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spans := e.spans(kitbase.GraphSpanName)
+	if len(spans) != 2 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{}
+	for _, s := range spans {
+		graphRunIDs[attrs(s)["launchdarkly.run.id"]] = true
+	}
+	if len(graphRunIDs) != 2 || graphRunIDs[""] {
+		t.Fatalf("graph run ids = %v, want two distinct", graphRunIDs)
+	}
+	nodeOf := nodeRunIDs(t, e.ld.tracks, graphRunIDs)
+	counts := perNode(nodeOf)
+	if len(nodeOf) != 4 || counts["root"] != 2 || counts["leaf"] != 2 {
+		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
+	}
+	tc := e.ld.events("$ld:ai:tool_call")
+	if len(tc) != 2 || tc[0].Data["runId"] == tc[1].Data["runId"] {
+		t.Fatalf("tool_call = %+v, want one per leaf entry", tc)
+	}
+	for _, c := range tc {
+		if id, _ := c.Data["runId"].(string); nodeOf[id] != "leaf" {
+			t.Errorf("tool_call runId = %q, want a leaf entry's run id", id)
+		}
+	}
+}
+
+// A non-Anthropic node runs through GraphDefinition.RunNode, which tracks
+// the call itself, so the adapter must not emit node events for it too.
+func TestToClaudeAgentsNonAnthropicNodeTrackedOnce(t *testing.T) {
+	flags := graphFlags(nil)
+	flags["leaf"] = agentVariation("leaf inst", map[string]any{"provider": map[string]any{"name": "OpenAI"}})
+	e := setup(t, flags, toolResp("mcp__subagents__leaf", `{"input":"sub"}`), textResp("done", 1, 1))
+	var leafCalls int
+	openAI := sdkapi.CreateHandler(aiserver.ProvidesFor{Provider: "OpenAI", Mode: aiserver.ModeAgent},
+		func(context.Context, aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			leafCalls++
+			return aiserver.HandlerResult{Output: "leaf out", Usage: map[string]any{"input_tokens": 3, "output_tokens": 2}}, nil
+		}, nil, aiserver.CaptureDefault)
+	def, err := aiserver.ResolveGraph(bg, "g", user, aiserver.GraphOptions{Handlers: []*aiserver.ProviderHandler{openAI}})
+	if err != nil || !def.Enabled {
+		t.Fatal(err)
+	}
+	if _, err := must(ToClaudeAgents(def, &AdapterOptions{Handler: e.opts})).Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if leafCalls != 1 {
+		t.Fatalf("leaf handler calls = %d, want 1", leafCalls)
+	}
+	counts := map[string]int{}
+	for _, tc := range e.ld.tracks {
+		if tc.Data["configKey"] == "leaf" {
+			counts[tc.Event]++
+		}
+	}
+	for _, event := range []string{"$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tokens:total", "$ld:ai:tokens:input", "$ld:ai:tokens:output"} {
+		if counts[event] != 1 {
+			t.Errorf("leaf %s events = %d, want 1 (from RunNode only)", event, counts[event])
+		}
+	}
+}
+
+// Sub-agents are tools of their parent and cycle back-edges are dropped, so
+// a node is re-entered by being called again: root calling leaf twice in one
+// invocation gives each leaf entry its own run id.
+func TestToClaudeAgentsReenteredNodeRunIDs(t *testing.T) {
+	e := setup(t, graphFlags(nil),
+		toolResp("mcp__subagents__leaf", `{"input":"one"}`), textResp("first", 1, 1),
+		toolResp("mcp__subagents__leaf", `{"input":"two"}`), textResp("second", 1, 1),
+		textResp("done", 1, 1))
+	if _, err := must(ToClaudeAgents(resolve(t), &AdapterOptions{Handler: e.opts})).Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	spans := e.spans(kitbase.GraphSpanName)
+	if len(spans) != 1 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{attrs(spans[0])["launchdarkly.run.id"]: true}
+	nodeOf := nodeRunIDs(t, e.ld.tracks, graphRunIDs)
+	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["leaf"] != 2 || counts["root"] != 1 {
+		t.Errorf("node run ids = %v, want three distinct: two for leaf, one for root", nodeOf)
+	}
+}
+
+// nodeRunIDs maps each node-level event's run id to its node's configKey,
+// checking that each run id belongs to one node and that $ld:ai:graph:*
+// events carry one of graphRunIDs.
+func nodeRunIDs(t *testing.T, tracks []trackCall, graphRunIDs map[string]bool) map[string]string {
+	t.Helper()
+	nodeOf := map[string]string{}
+	for _, tc := range tracks {
+		runID, _ := tc.Data["runId"].(string)
+		switch {
+		case strings.HasPrefix(tc.Event, "$ld:ai:graph:"):
+			if !graphRunIDs[runID] {
+				t.Errorf("%s runId = %q, want a graph run id %v", tc.Event, runID, graphRunIDs)
+			}
+		case strings.HasPrefix(tc.Event, "$ld:ai:generation:"), strings.HasPrefix(tc.Event, "$ld:ai:tokens:"),
+			strings.HasPrefix(tc.Event, "$ld:ai:tool_call"), tc.Event == "$ld:ai:duration:total":
+			key, _ := tc.Data["configKey"].(string)
+			if tc.Data["graphKey"] != "g" {
+				t.Errorf("%s graphKey = %v", tc.Event, tc.Data["graphKey"])
+			}
+			if runID == "" || graphRunIDs[runID] {
+				t.Errorf("%s (%s) runId = %q, want a node run id", tc.Event, key, runID)
+			}
+			if prev, ok := nodeOf[runID]; ok && prev != key {
+				t.Errorf("%s runId %q is used by %s and %s", tc.Event, runID, prev, key)
+			}
+			nodeOf[runID] = key
+		}
+	}
+	return nodeOf
+}
+
+func perNode(nodeOf map[string]string) map[string]int {
+	n := map[string]int{}
+	for _, key := range nodeOf {
+		n[key]++
+	}
+	return n
 }
