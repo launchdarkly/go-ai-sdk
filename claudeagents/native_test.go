@@ -516,34 +516,9 @@ func TestToClaudeAgentsNodeRunIDs(t *testing.T) {
 	if len(graphRunIDs) != 2 || graphRunIDs[""] {
 		t.Fatalf("graph run ids = %v, want two distinct", graphRunIDs)
 	}
-	nodeOf := map[string]string{} // node run id -> configKey
-	for _, tc := range e.ld.tracks {
-		runID, _ := tc.Data["runId"].(string)
-		switch {
-		case strings.HasPrefix(tc.Event, "$ld:ai:graph:"):
-			if !graphRunIDs[runID] {
-				t.Errorf("%s runId = %q, want a graph run id %v", tc.Event, runID, graphRunIDs)
-			}
-		case strings.HasPrefix(tc.Event, "$ld:ai:generation:"), strings.HasPrefix(tc.Event, "$ld:ai:tokens:"),
-			strings.HasPrefix(tc.Event, "$ld:ai:tool_call"), tc.Event == "$ld:ai:duration:total":
-			key, _ := tc.Data["configKey"].(string)
-			if tc.Data["graphKey"] != "g" {
-				t.Errorf("%s graphKey = %v", tc.Event, tc.Data["graphKey"])
-			}
-			if runID == "" || graphRunIDs[runID] {
-				t.Errorf("%s (%s) runId = %q, want a node run id", tc.Event, key, runID)
-			}
-			if prev, ok := nodeOf[runID]; ok && prev != key {
-				t.Errorf("%s runId %q is used by %s and %s", tc.Event, runID, prev, key)
-			}
-			nodeOf[runID] = key
-		}
-	}
-	perNode := map[string]int{}
-	for _, key := range nodeOf {
-		perNode[key]++
-	}
-	if len(nodeOf) != 4 || perNode["root"] != 2 || perNode["leaf"] != 2 {
+	nodeOf := nodeRunIDs(t, e.ld.tracks, graphRunIDs)
+	counts := perNode(nodeOf)
+	if len(nodeOf) != 4 || counts["root"] != 2 || counts["leaf"] != 2 {
 		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
 	}
 	tc := e.ld.events("$ld:ai:tool_call")
@@ -590,4 +565,65 @@ func TestToClaudeAgentsNonAnthropicNodeTrackedOnce(t *testing.T) {
 			t.Errorf("leaf %s events = %d, want 1 (from RunNode only)", event, counts[event])
 		}
 	}
+}
+
+// Sub-agents are tools of their parent and cycle back-edges are dropped, so
+// a node is re-entered by being called again: root calling leaf twice in one
+// invocation gives each leaf entry its own run id.
+func TestToClaudeAgentsReenteredNodeRunIDs(t *testing.T) {
+	e := setup(t, graphFlags(nil),
+		toolResp("mcp__subagents__leaf", `{"input":"one"}`), textResp("first", 1, 1),
+		toolResp("mcp__subagents__leaf", `{"input":"two"}`), textResp("second", 1, 1),
+		textResp("done", 1, 1))
+	if _, err := must(ToClaudeAgents(resolve(t), &AdapterOptions{Handler: e.opts})).Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	spans := e.spans(kitbase.GraphSpanName)
+	if len(spans) != 1 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{attrs(spans[0])["launchdarkly.run.id"]: true}
+	nodeOf := nodeRunIDs(t, e.ld.tracks, graphRunIDs)
+	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["leaf"] != 2 || counts["root"] != 1 {
+		t.Errorf("node run ids = %v, want three distinct: two for leaf, one for root", nodeOf)
+	}
+}
+
+// nodeRunIDs maps each node-level event's run id to its node's configKey,
+// checking that each run id belongs to one node and that $ld:ai:graph:*
+// events carry one of graphRunIDs.
+func nodeRunIDs(t *testing.T, tracks []trackCall, graphRunIDs map[string]bool) map[string]string {
+	t.Helper()
+	nodeOf := map[string]string{}
+	for _, tc := range tracks {
+		runID, _ := tc.Data["runId"].(string)
+		switch {
+		case strings.HasPrefix(tc.Event, "$ld:ai:graph:"):
+			if !graphRunIDs[runID] {
+				t.Errorf("%s runId = %q, want a graph run id %v", tc.Event, runID, graphRunIDs)
+			}
+		case strings.HasPrefix(tc.Event, "$ld:ai:generation:"), strings.HasPrefix(tc.Event, "$ld:ai:tokens:"),
+			strings.HasPrefix(tc.Event, "$ld:ai:tool_call"), tc.Event == "$ld:ai:duration:total":
+			key, _ := tc.Data["configKey"].(string)
+			if tc.Data["graphKey"] != "g" {
+				t.Errorf("%s graphKey = %v", tc.Event, tc.Data["graphKey"])
+			}
+			if runID == "" || graphRunIDs[runID] {
+				t.Errorf("%s (%s) runId = %q, want a node run id", tc.Event, key, runID)
+			}
+			if prev, ok := nodeOf[runID]; ok && prev != key {
+				t.Errorf("%s runId %q is used by %s and %s", tc.Event, runID, prev, key)
+			}
+			nodeOf[runID] = key
+		}
+	}
+	return nodeOf
+}
+
+func perNode(nodeOf map[string]string) map[string]int {
+	n := map[string]int{}
+	for _, key := range nodeOf {
+		n[key]++
+	}
+	return n
 }

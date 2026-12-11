@@ -476,8 +476,53 @@ func TestToOpenAIAgentsNodeRunIDs(t *testing.T) {
 	if len(graphRunIDs) != 2 || graphRunIDs[""] {
 		t.Fatalf("graph run ids = %v, want two distinct", graphRunIDs)
 	}
-	nodeOf := map[string]string{} // node run id -> configKey
-	for _, tc := range ld.tracks {
+	nodeOf := nodeRunIDs(t, ld.tracks, graphRunIDs)
+	counts := perNode(nodeOf)
+	if len(nodeOf) != 4 || counts["triage"] != 2 || counts["billing"] != 2 {
+		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
+	}
+	tc := ld.events("$ld:ai:tool_call")
+	if len(tc) != 2 || tc[0].data["runId"] == tc[1].data["runId"] {
+		t.Fatalf("tool_call = %+v, want one per billing entry", tc)
+	}
+	for _, c := range tc {
+		if id, _ := c.data["runId"].(string); nodeOf[id] != "billing" {
+			t.Errorf("tool_call runId = %q, want a billing entry's run id", id)
+		}
+	}
+}
+
+// A node entered twice in one invocation (triage -> billing -> triage) gets a
+// run id per entry: the id ends at the hand-off out.
+func TestToOpenAIAgentsReenteredNodeRunIDs(t *testing.T) {
+	ld := twoNode(map[string]map[string]any{"g": graphFlag("triage", map[string][]any{
+		"triage": {map[string]any{"key": "billing"}}, "billing": {map[string]any{"key": "triage"}},
+	})})
+	installClient(t, ld)
+	exp := tracer(t)
+	_, c := fakeClient(t,
+		toolResp("r1", "transfer_to_billing", "{}"), toolResp("r2", "transfer_to_triage", "{}"), textResp("back", 1, 1))
+	if _, err := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{Context: user, Handler: Options{Client: c}})).Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	spans := spansByName(exp)[kitbase.GraphSpanName]
+	if len(spans) != 1 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{attrs(spans[0])["launchdarkly.run.id"]: true}
+	nodeOf := nodeRunIDs(t, ld.tracks, graphRunIDs)
+	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["triage"] != 2 || counts["billing"] != 1 {
+		t.Errorf("node run ids = %v, want three distinct: two for triage, one for billing", nodeOf)
+	}
+}
+
+// nodeRunIDs maps each node-level event's run id to its node's configKey,
+// checking that each run id belongs to one node and that $ld:ai:graph:*
+// events carry one of graphRunIDs.
+func nodeRunIDs(t *testing.T, tracks []trackCall, graphRunIDs map[string]bool) map[string]string {
+	t.Helper()
+	nodeOf := map[string]string{}
+	for _, tc := range tracks {
 		runID, _ := tc.data["runId"].(string)
 		switch {
 		case strings.HasPrefix(tc.event, "$ld:ai:graph:"):
@@ -499,20 +544,13 @@ func TestToOpenAIAgentsNodeRunIDs(t *testing.T) {
 			nodeOf[runID] = key
 		}
 	}
-	perNode := map[string]int{}
+	return nodeOf
+}
+
+func perNode(nodeOf map[string]string) map[string]int {
+	n := map[string]int{}
 	for _, key := range nodeOf {
-		perNode[key]++
+		n[key]++
 	}
-	if len(nodeOf) != 4 || perNode["triage"] != 2 || perNode["billing"] != 2 {
-		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
-	}
-	tc := ld.events("$ld:ai:tool_call")
-	if len(tc) != 2 || tc[0].data["runId"] == tc[1].data["runId"] {
-		t.Fatalf("tool_call = %+v, want one per billing entry", tc)
-	}
-	for _, c := range tc {
-		if id, _ := c.data["runId"].(string); nodeOf[id] != "billing" {
-			t.Errorf("tool_call runId = %q, want a billing entry's run id", id)
-		}
-	}
+	return n
 }
