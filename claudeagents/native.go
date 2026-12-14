@@ -265,7 +265,8 @@ func (r *graphRun) runNode(ctx context.Context, sa *subAgent, input string, hist
 		return aiserver.ToolResultString(res.Response), nil
 	}
 
-	td := handlerkit.NodeTrackData(n, r.def.Key, r.runTD.RunID)
+	// Each entry is its own model call, so it is tracked as its own run.
+	td := handlerkit.NodeTrackData(n, r.def.Key, uuid.NewString())
 	vars := maps.Clone(r.variables)
 	if vars == nil {
 		vars = map[string]any{}

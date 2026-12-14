@@ -106,8 +106,8 @@ tool tracks `$ld:ai:graph:node` once per node with a 0-based `index`, runs the c
 own sub-agent tools, and then tracks `$ld:ai:graph:handoff_success` (`sourceKey`/`targetKey`), or
 `:handoff_failure` when the child failed. `$ld:ai:graph:*` events carry the graph's `TrackData`
 (as `aiserver.Graph`); a definition resolved without a context tracks nothing. Each Anthropic
-node tracks its own generation, duration and token events under a node `TrackData` that shares
-the graph's run id. A node opens no `invoke_agent` root: its `chat` / `execute_tool` spans nest
+node tracks its own generation, duration, token and tool-call events under a node `TrackData`
+with a fresh run id per entry: each node is its own model call and is counted as its own run. A node opens no `invoke_agent` root: its `chat` / `execute_tool` spans nest
 under the graph span (a sub-agent's under the calling tool span), and its `$ld:ai:graph:node`
 event identifies it. A non-Anthropic node runs through `GraphDefinition.RunNode` and gets no
 sub-agent tools. The `launchdarkly.graph` span carries `launchdarkly.graph.key`, `launchdarkly.graph.path` and
