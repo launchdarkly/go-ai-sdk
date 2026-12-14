@@ -481,6 +481,7 @@ func TestToOpenAIAgentsNodeRunIDs(t *testing.T) {
 	if len(nodeOf) != 4 || counts["triage"] != 2 || counts["billing"] != 2 {
 		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
 	}
+	oneGenerationPerRun(t, ld.tracks, nodeOf)
 	tc := ld.events("$ld:ai:tool_call")
 	if len(tc) != 2 || tc[0].data["runId"] == tc[1].data["runId"] {
 		t.Fatalf("tool_call = %+v, want one per billing entry", tc)
@@ -514,6 +515,7 @@ func TestToOpenAIAgentsReenteredNodeRunIDs(t *testing.T) {
 	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["triage"] != 2 || counts["billing"] != 1 {
 		t.Errorf("node run ids = %v, want three distinct: two for triage, one for billing", nodeOf)
 	}
+	oneGenerationPerRun(t, ld.tracks, nodeOf)
 }
 
 // nodeRunIDs maps each node-level event's run id to its node's configKey,
@@ -553,4 +555,79 @@ func perNode(nodeOf map[string]string) map[string]int {
 		n[key]++
 	}
 	return n
+}
+
+// oneGenerationPerRun checks that each node run id in nodeOf carries exactly
+// one $ld:ai:generation:success, so a node run that hands off, or a node's
+// second entry, cannot lose its generation event behind its other events.
+func oneGenerationPerRun(t *testing.T, tracks []trackCall, nodeOf map[string]string) {
+	t.Helper()
+	gens := map[string]int{}
+	for _, tc := range tracks {
+		if tc.event == "$ld:ai:generation:success" {
+			id, _ := tc.data["runId"].(string)
+			gens[id]++
+		}
+	}
+	for id, key := range nodeOf {
+		if gens[id] != 1 {
+			t.Errorf("%s run %q generation:success = %d, want 1", key, id, gens[id])
+		}
+	}
+}
+
+// A root that calls a tool and then hands off is one node run: its
+// generation, duration and tool_call share one run id, and the leaf's run id
+// differs. The hand-off is not an entry of its own; only the target's
+// agentStart mints a run id.
+func TestToOpenAIAgentsToolThenHandoffRunIDs(t *testing.T) {
+	ld := twoNode(nil)
+	installClient(t, ld)
+	_, c := fakeClient(t,
+		toolResp("r1", "lookup", "{}"), toolResp("r2", "transfer_to_billing", "{}"), textResp("billed", 1, 1))
+	var calls []string
+	g := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{ToolHandlers: handlersFor(&calls), Context: user, Handler: Options{Client: c}}))
+	if _, err := g.Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(calls, []string{"lookup"}) {
+		t.Fatalf("calls = %v", calls)
+	}
+	checkToolThenHandoff(t, ld.tracks)
+}
+
+// checkToolThenHandoff checks that triage's generation:success,
+// duration:total and tool_call carry one run id, once each, and that
+// billing's generation:success carries a different one.
+func checkToolThenHandoff(t *testing.T, tracks []trackCall) {
+	t.Helper()
+	ids := map[string]map[string][]string{} // configKey -> event -> run ids
+	for _, tc := range tracks {
+		switch tc.event {
+		case "$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tool_call":
+			key, _ := tc.data["configKey"].(string)
+			id, _ := tc.data["runId"].(string)
+			if ids[key] == nil {
+				ids[key] = map[string][]string{}
+			}
+			ids[key][tc.event] = append(ids[key][tc.event], id)
+		}
+	}
+	root := ids["triage"]
+	var rootID string
+	for _, event := range []string{"$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tool_call"} {
+		got := root[event]
+		if len(got) != 1 || got[0] == "" {
+			t.Fatalf("triage %s run ids = %v, want one", event, got)
+		}
+		if rootID == "" {
+			rootID = got[0]
+		} else if got[0] != rootID {
+			t.Errorf("triage %s runId = %q, want %q (the root's one run id)", event, got[0], rootID)
+		}
+	}
+	leaf := ids["billing"]["$ld:ai:generation:success"]
+	if len(leaf) != 1 || leaf[0] == "" || leaf[0] == rootID {
+		t.Errorf("billing generation:success run ids = %v, want one that differs from triage's %q", leaf, rootID)
+	}
 }

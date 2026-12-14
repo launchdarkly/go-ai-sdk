@@ -521,6 +521,7 @@ func TestToClaudeAgentsNodeRunIDs(t *testing.T) {
 	if len(nodeOf) != 4 || counts["root"] != 2 || counts["leaf"] != 2 {
 		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
 	}
+	oneGenerationPerRun(t, e.ld.tracks, nodeOf)
 	tc := e.ld.events("$ld:ai:tool_call")
 	if len(tc) != 2 || tc[0].Data["runId"] == tc[1].Data["runId"] {
 		t.Fatalf("tool_call = %+v, want one per leaf entry", tc)
@@ -587,6 +588,7 @@ func TestToClaudeAgentsReenteredNodeRunIDs(t *testing.T) {
 	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["leaf"] != 2 || counts["root"] != 1 {
 		t.Errorf("node run ids = %v, want three distinct: two for leaf, one for root", nodeOf)
 	}
+	oneGenerationPerRun(t, e.ld.tracks, nodeOf)
 }
 
 // nodeRunIDs maps each node-level event's run id to its node's configKey,
@@ -626,4 +628,23 @@ func perNode(nodeOf map[string]string) map[string]int {
 		n[key]++
 	}
 	return n
+}
+
+// oneGenerationPerRun checks that each node run id in nodeOf carries exactly
+// one $ld:ai:generation:success, so a node run that hands off, or a node's
+// second entry, cannot lose its generation event behind its other events.
+func oneGenerationPerRun(t *testing.T, tracks []trackCall, nodeOf map[string]string) {
+	t.Helper()
+	gens := map[string]int{}
+	for _, tc := range tracks {
+		if tc.Event == "$ld:ai:generation:success" {
+			id, _ := tc.Data["runId"].(string)
+			gens[id]++
+		}
+	}
+	for id, key := range nodeOf {
+		if gens[id] != 1 {
+			t.Errorf("%s run %q generation:success = %d, want 1", key, id, gens[id])
+		}
+	}
 }

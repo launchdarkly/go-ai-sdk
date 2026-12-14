@@ -207,6 +207,9 @@ func (n *nativeRun) hooks() hooks {
 	return hooks{
 		agentStart: n.agentStart,
 		agentEnd:   func(a *agent, output any) { n.endSegment(nil, aiserver.ToolResultString(output)) },
+		// A hand-off and its target's start are one node entry: this hook
+		// only ends the source's run, and the runner then calls agentStart
+		// for the target, which alone mints the target's run id.
 		handoff: func(from, _ *agent) {
 			n.endSegment(nil, n.seg.text)
 			n.from = from
