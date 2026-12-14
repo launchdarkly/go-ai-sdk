@@ -1,8 +1,8 @@
 // Package langchainmessages is the LangChain messages handler for aiserver
 // (providesFor */messages), built on the SDK's llms package. One handler
 // serves any provider: the config's provider.name picks a built-in llms model
-// (Anthropic, Bedrock, or OpenAI Chat Completions for anything else), or the
-// caller injects one.
+// (Anthropic, Bedrock, Gemini, or OpenAI Chat Completions for anything else),
+// or the caller injects one.
 package langchainmessages
 
 import (
@@ -61,10 +61,10 @@ type Options struct {
 	Model llms.Model
 	// ModelFactory is called per request when Model is nil. When both are nil
 	// the handler builds a built-in llms model from config.provider.name:
-	// "anthropic", "bedrock", or OpenAI for anything else.
+	// "anthropic", "bedrock", "gemini", or OpenAI for anything else.
 	ModelFactory ModelFactory
 	// MaxRetries is the retry count on the built-in model the handler builds
-	// (OpenAI, Anthropic or Bedrock). nil keeps the provider SDK's default; 0
+	// (OpenAI, Anthropic, Bedrock, or Gemini). nil keeps the provider SDK's default; 0
 	// means a single attempt. A negative count, or MaxRetries together with
 	// Model or ModelFactory, is refused by NewHandler: set retries on that
 	// model instead.
@@ -193,7 +193,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		r.Fail(err)
 		return res, err
 	}
-	opts := langchainwire.CallOptions(cfg.Model.Parameters)
+	opts := langchainwire.ModelCallOptions(cfg)
 	if len(tools) > 0 {
 		opts = append(opts, llms.WithTools(tools))
 	}
