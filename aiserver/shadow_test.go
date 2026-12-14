@@ -460,3 +460,27 @@ func TestTimeoutIsReportedWhenTheHandlerStopsAtTheDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowConfigurationIsStrippedEvenWhenNull(t *testing.T) {
+	payload := enabledConfig("OpenAI", "completion", nil)
+	payload["shadowConfiguration"] = nil
+	for _, detail := range []bool{true, false} {
+		t.Run(fmt.Sprintf("JSONVariationDetail %v", detail), func(t *testing.T) {
+			if detail {
+				withDetailFake(t, payload)
+			} else {
+				withFake(t, map[string]any{"cfg": payload})
+			}
+			seen := HandlerRequest{}
+			a := stubHandler("OpenAI", ModeMessages, "served", nil, &seen)
+			resp, err := Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{a}, SkipShadows: true}).
+				Invoke(context.Background(), "hello", userCtx)
+			if err != nil || resp.Response != "served" || len(resp.ShadowTasks) != 0 {
+				t.Fatalf("resp %+v, err %v", resp, err)
+			}
+			if _, ok := seen.Config.Raw["shadowConfiguration"]; ok {
+				t.Fatal("the served handler saw a null shadowConfiguration")
+			}
+		})
+	}
+}

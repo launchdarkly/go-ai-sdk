@@ -142,8 +142,9 @@ type detailClient interface {
 }
 
 // variation is Config's flag evaluation: it reads the reason when the client
-// can, and removes shadowConfiguration before the served variation runs. A
-// client without JSONVariationDetail runs no shadows.
+// can, and removes the shadowConfiguration key, even when it is null, before
+// the served variation runs. A client without JSONVariationDetail runs no
+// shadows.
 func (e *shadowEval) variation(client bridge.VariationClient, key string, c ldcontext.Context, def ldvalue.Value) (ldvalue.Value, error) {
 	var v ldvalue.Value
 	var err error
@@ -154,11 +155,13 @@ func (e *shadowEval) variation(client bridge.VariationClient, key string, c ldco
 	} else {
 		v, err = client.JSONVariation(key, c, def)
 	}
-	shadows := v.GetByKey("shadowConfiguration")
-	if shadows.IsNull() {
+	shadows, present := v.TryGetByKey("shadowConfiguration")
+	if !present {
 		return v, err
 	}
-	_ = json.Unmarshal([]byte(shadows.JSONString()), &e.shadows)
+	if !shadows.IsNull() {
+		_ = json.Unmarshal([]byte(shadows.JSONString()), &e.shadows)
+	}
 	stripped := ldvalue.ObjectBuildWithCapacity(v.Count())
 	for _, k := range v.Keys(nil) {
 		if k != "shadowConfiguration" {
