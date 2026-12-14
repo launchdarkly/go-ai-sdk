@@ -7,6 +7,7 @@ package bedrockmessages
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
@@ -124,6 +125,9 @@ type InvokeOptions struct {
 	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
 	// instead of running them in the background.
 	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed as the third argument to Invoke, nil when unset.
 	Variables map[string]any
 	// Handler configures the handler built for this call.
@@ -132,6 +136,12 @@ type InvokeOptions struct {
 
 // BedrockMessages invokes configKey through a fresh Bedrock messages handler.
 // opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, so only a shadow whose variation is a Bedrock messages config
+// runs; a shadow on any other provider or mode is skipped with a debug log.
+// To run those, call aiserver.Config with a handler for each provider.
 func BedrockMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("bedrock-messages.bedrockMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -144,6 +154,6 @@ func BedrockMessages(ctx context.Context, configKey, userInput string, userCtx l
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h.provider()},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
-		SkipShadows: opts.SkipShadows,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }

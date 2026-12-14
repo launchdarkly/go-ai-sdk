@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/openai/openai-go/v3"
@@ -104,6 +105,9 @@ type InvokeOptions struct {
 	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
 	// instead of running them in the background.
 	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to the config.
 	Variables map[string]any
 	// Handler configures the handler built for this call.
@@ -112,6 +116,12 @@ type InvokeOptions struct {
 
 // OpenAIMessages invokes configKey through a fresh OpenAI messages handler.
 // opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, so only a shadow whose variation is a OpenAI messages config
+// runs; a shadow on any other provider or mode is skipped with a debug log.
+// To run those, call aiserver.Config with a handler for each provider.
 func OpenAIMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("openai-messages.openaiMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -124,7 +134,7 @@ func OpenAIMessages(ctx context.Context, configKey, userInput string, userCtx ld
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
-		SkipShadows: opts.SkipShadows,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
