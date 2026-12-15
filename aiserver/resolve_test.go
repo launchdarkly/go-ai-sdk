@@ -1362,3 +1362,90 @@ func TestResolvedPromptJudgesStartAfterTheRunIsRecorded(t *testing.T) {
 		t.Errorf("judged %d of 50 runs; a judge ran before the run recorded %v", judged, missing)
 	}
 }
+
+// A served variation that defines no prompt keeps the code's prompt, in
+// either shape, and still applies its own model, provider and parameters;
+// the run is tracked under the served variation.
+func TestResolvePromptVariationWithoutAPromptKeepsTheCodes(t *testing.T) {
+	codeMessages := []Message{{Role: "system", Text: "code system"}, {Role: "user", Text: "code turn"}}
+	for _, tc := range []struct {
+		name   string
+		strip  func(v map[string]any)
+		prompt Prompt
+	}{
+		{"empty instructions, instruction string", func(v map[string]any) { v["instructions"] = "" }, Prompt{Text: codePromptText}},
+		{"missing instructions, instruction string", func(v map[string]any) { delete(v, "instructions") }, Prompt{Text: codePromptText}},
+		{"empty instructions, message list", func(v map[string]any) { v["instructions"] = "" }, Prompt{Messages: codeMessages}},
+		{"missing instructions, message list", func(v map[string]any) { delete(v, "instructions") }, Prompt{Messages: codeMessages}},
+		{"classifiers only: empty messages, no instructions", func(v map[string]any) { delete(v, "instructions"); v["messages"] = []any{} }, Prompt{Text: codePromptText}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := otherVariation(nil)
+			tc.strip(v)
+			d := withResolveFake(t, map[string]any{"cfg": v})
+			args := codeArgs()
+			args.Prompt = tc.prompt
+			rp, _ := ResolvePrompt(bg, args)
+			if !reflect.DeepEqual(rp.Prompt, tc.prompt) {
+				t.Errorf("prompt %+v, want the code's %+v", rp.Prompt, tc.prompt)
+			}
+			if rp.Source != ResolvedSourceVariation || rp.VariationKey != "candidate" || rp.Model != "claude-x" || rp.Provider != "Anthropic" ||
+				rp.Parameters["max_tokens"] != 100.0 || rp.Parameters["temperature"] != 0.5 || rp.Parameters["top_p"] != 0.8 {
+				t.Errorf("resolved %+v, want the variation's model, provider and parameters", rp)
+			}
+			if tc.prompt.isMessages() {
+				rp.Prompt.Messages[0].Text = "changed"
+				if args.Prompt.Messages[0].Text != "code system" {
+					t.Error("the resolved prompt shares the code's messages")
+				}
+			}
+			if _, err := rp.Track(bg, "hi", okCall(anthropicResponse())); err != nil {
+				t.Fatal(err)
+			}
+			if ok := d.events("$ld:ai:generation:success"); len(ok) != 1 || ok[0].Data["variationKey"] != "candidate" {
+				t.Errorf("success events %v, want one under the served variation", ok)
+			}
+		})
+	}
+}
+
+// A variation with empty instructions and messages runs its messages. An
+// instruction string can take only system messages, so a variation whose
+// messages are all user or assistant turns keeps the code's prompt there,
+// with the one warning for dropped messages.
+func TestResolvePromptEmptyInstructionsWithMessages(t *testing.T) {
+	v := otherVariation(map[string]any{"instructions": "", "messages": []any{
+		map[string]any{"role": "user", "content": "Hello {{tone}}."},
+	}})
+	t.Run("a message list runs them", func(t *testing.T) {
+		d := withResolveFake(t, map[string]any{"cfg": v})
+		args := codeArgs()
+		args.Prompt = Prompt{Messages: []Message{{Role: "system", Text: "code"}}}
+		rp, _ := ResolvePrompt(bg, args)
+		want := []Message{{Role: "user", Text: "Hello brief."}}
+		if !reflect.DeepEqual(rp.Prompt.Messages, want) || rp.Source != ResolvedSourceVariation {
+			t.Errorf("prompt %+v source %s, want %+v from the variation", rp.Prompt.Messages, rp.Source, want)
+		}
+		_, _ = rp.Track(bg, "hi", okCall(anthropicResponse()))
+		if ok := d.events("$ld:ai:generation:success"); len(ok) != 1 || ok[0].Data["variationKey"] != "candidate" {
+			t.Errorf("success events %v, want one under the served variation", ok)
+		}
+	})
+	t.Run("an instruction string keeps the code's prompt", func(t *testing.T) {
+		d := withResolveFake(t, map[string]any{"cfg": v})
+		logs := recordLogs(t)
+		for range 2 {
+			rp, _ := ResolvePrompt(bg, codeArgs())
+			if rp.Prompt.Text != codePromptText || rp.Prompt.isMessages() || rp.Model != "claude-x" {
+				t.Errorf("prompt %+v model %s, want the code's prompt with the variation's model", rp.Prompt, rp.Model)
+			}
+			_, _ = rp.Track(bg, "hi", okCall(anthropicResponse()))
+		}
+		if n := logs.matching(slog.LevelWarn, "dropped"); n != 1 {
+			t.Errorf("dropped messages warned %d times, want once", n)
+		}
+		if ok := d.events("$ld:ai:generation:success"); len(ok) != 2 || ok[0].Data["variationKey"] != "candidate" {
+			t.Errorf("success events %v, want two under the served variation", ok)
+		}
+	})
+}

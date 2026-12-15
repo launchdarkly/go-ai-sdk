@@ -166,8 +166,11 @@ type promptRun struct {
 //   - Another variation served: that variation's prompt (rendered with
 //     args.Variables and ldContext, converted to the code's shape), model,
 //     provider and parameters (merged key by key over the code's), tracked
-//     under that variation. Content that cannot be converted runs the code's
-//     values, untracked, with a warning.
+//     under that variation. A variation with empty or missing instructions
+//     and no messages keeps the code's prompt (so does one whose only
+//     messages are user or assistant turns, for an instruction string), with
+//     that variation's model, provider and parameters. Content that cannot
+//     be converted runs the code's values, untracked, with a warning.
 //   - Off, missing, unreachable or invalid: the code's own values, with no
 //     events; each condition is logged once per process and config key.
 //
@@ -213,7 +216,7 @@ func resolvePrompt(ctx context.Context, args ResolvePromptArgs) (out *ResolvedPr
 		logOnce(slog.LevelInfo, args.Key+"|off", "Running the code-defined prompt: its AI Config is turned off", "configKey", args.Key)
 		return codeFallback(args)
 	}
-	cfg, err := kitParseAiConfig(raw)
+	cfg, err := parsePromptVariation(raw)
 	if err != nil {
 		logOnce(slog.LevelWarn, args.Key+"|invalid", "Running the code-defined prompt: its AI Config variation is invalid",
 			"configKey", args.Key, "variationKey", meta.VariationKey, "error", err.Error())
@@ -252,7 +255,10 @@ func resolvePrompt(ctx context.Context, args ResolvePromptArgs) (out *ResolvedPr
 // linked variation once LaunchDarkly owns it. The prompt form takes any
 // provider, so the only content it cannot run is content that fails to
 // convert (rendering a variable panics, for one): then the code's own values
-// run, untracked, with one warning per variation key.
+// run, untracked, with one warning per variation key. A variation that
+// defines no prompt for the code's shape (definesNoPrompt) keeps the code's
+// prompt and applies only its model, provider and parameters, still tracked
+// under the served variation.
 func mapVariation(args ResolvePromptArgs, cfg AiConfig, meta VariationMeta, run *promptRun) (out *ResolvedPrompt) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -268,6 +274,11 @@ func mapVariation(args ResolvePromptArgs, cfg AiConfig, meta VariationMeta, run 
 	}
 	vars[kitbase.VarLDContext] = kitbase.ContextToMap(args.Context)
 	prompt, dropped := servedPrompt(cfg, args.Prompt.isMessages(), vars)
+	if definesNoPrompt(cfg, args.Prompt.isMessages()) {
+		// The variation changes only other fields (model, parameters,
+		// judges): the code's prompt runs with them.
+		prompt = copyPrompt(args.Prompt)
+	}
 	if dropped {
 		logOnce(slog.LevelWarn, args.Key+"|dropped|"+meta.VariationKey,
 			"The served variation's non-system messages cannot go into an instruction string; they are dropped",
@@ -284,6 +295,43 @@ func mapVariation(args ResolvePromptArgs, cfg AiConfig, meta VariationMeta, run 
 		Prompt: prompt, Model: cfg.Model.Name, Provider: cfg.Provider.Name, Parameters: params,
 		Source: ResolvedSourceVariation, VariationKey: meta.VariationKey, run: run,
 	}
+}
+
+// parsePromptVariation parses the served variation for the prompt form. A
+// variation with no instructions and no messages (one that only changes the
+// model, parameters or judges) is valid here: it defines no prompt, so the
+// code's runs. Every other rule is kitParseAiConfig's.
+func parsePromptVariation(raw any) (AiConfig, error) {
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return kitParseAiConfig(raw)
+	}
+	_, hasInstructions := obj["instructions"].(string)
+	msgs, _ := obj["messages"].([]any)
+	if hasInstructions || len(msgs) > 0 {
+		return kitParseAiConfig(raw)
+	}
+	withEmpty := maps.Clone(obj)
+	withEmpty["instructions"] = ""
+	cfg, err := kitParseAiConfig(withEmpty)
+	if err == nil {
+		cfg.Raw = obj
+	}
+	return cfg, err
+}
+
+// definesNoPrompt reports a variation that gives the code's shape no
+// prompt: empty or missing instructions and no messages, or, for an
+// instruction string, empty instructions and messages with no system turn
+// (user and assistant turns cannot become the string).
+func definesNoPrompt(cfg AiConfig, asMessages bool) bool {
+	if cfg.Instructions != "" {
+		return false
+	}
+	if asMessages {
+		return len(cfg.Messages) == 0
+	}
+	return !slices.ContainsFunc(cfg.Messages, func(m Message) bool { return m.Role == "system" })
 }
 
 // clientNotReady reports an evaluation the LaunchDarkly client could not make

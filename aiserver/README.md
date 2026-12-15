@@ -321,6 +321,15 @@ messages are joined with `"\n"` into one string (its other messages are
 dropped, with one warning), and an instruction string becomes one `system`
 message.
 
+A served variation that defines no prompt (empty or missing `instructions`
+and no `messages`, such as one that only changes the model or adds judges)
+keeps the code's prompt and applies only its model, provider and
+parameters; the run is still tracked under that variation. A variation with
+empty `instructions` and a `messages` list runs its messages. For an
+instruction string only its `system` messages can become the text, so if
+they are all user or assistant turns the code's prompt runs, with the one
+warning for dropped messages.
+
 `Track(ctx, input, call, opts...)` returns `call`'s response and error unchanged. A
 run is one `Track` call with its own `runId`: `$ld:ai:generation:success` or
 `:error`, `$ld:ai:duration:total` and `$ld:ai:tokens:*` (when reported), and an
