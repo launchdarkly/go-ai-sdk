@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 // errorTypeCancelled is the error.type of a call the application cancelled:
@@ -36,10 +39,63 @@ func kitRegisterErrorClassifier(name string, fn func(error) (string, int, bool))
 
 func classify(err error) (string, int, bool) {
 	classifiersMu.RLock()
-	defer classifiersMu.RUnlock()
 	for _, fn := range classifiers {
 		if typ, status, ok := fn(err); ok {
+			classifiersMu.RUnlock()
 			return typ, status, true
+		}
+	}
+	classifiersMu.RUnlock()
+	return classifyByPackage(err)
+}
+
+// providerErrors are the provider SDK error types core recognizes without
+// importing them, for a call the application makes itself (a code-defined
+// prompt's Track) when no wire package has registered a classifier: the
+// package path prefix, the type name, the int field that holds the HTTP
+// status, and how the TypeScript and Python SDKs name the error.
+var providerErrors = []struct {
+	pkgPrefix, typeName, statusField string
+	name                             func(status int) string
+}{
+	{"github.com/anthropics/anthropic-sdk-go", "Error", "StatusCode", kitbase.APIErrorClass},
+	{"github.com/openai/openai-go", "Error", "StatusCode", kitbase.APIErrorClass},
+	{"google.golang.org/genai", "APIError", "Code", func(int) string { return "ApiError" }},
+}
+
+// classifyByPackage walks err's chain for a providerErrors type.
+func classifyByPackage(err error) (string, int, bool) {
+	for err != nil {
+		v := reflect.ValueOf(err)
+		for v.Kind() == reflect.Pointer && !v.IsNil() {
+			v = v.Elem()
+		}
+		if v.Kind() == reflect.Struct {
+			t := v.Type()
+			for _, p := range providerErrors {
+				if t.Name() != p.typeName || !strings.HasPrefix(t.PkgPath(), p.pkgPrefix) {
+					continue
+				}
+				f := v.FieldByName(p.statusField)
+				if !f.IsValid() || !f.CanInt() {
+					continue
+				}
+				status := int(f.Int())
+				return p.name(status), status, true
+			}
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() error }:
+			err = u.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range u.Unwrap() {
+				if typ, status, ok := classifyByPackage(e); ok {
+					return typ, status, true
+				}
+			}
+			return "", 0, false
+		default:
+			return "", 0, false
 		}
 	}
 	return "", 0, false
@@ -56,7 +112,8 @@ func isCancelled(ctx context.Context, err error) bool {
 }
 
 // errorType is a failure's error.type: a registered provider classifier's
-// name, else the code of an AWS-style API error, else the dynamic type name
+// name, else a known provider SDK error recognized by package path
+// (providerErrors), else the code of an AWS-style API error, else the dynamic type name
 // of the first error in the chain that is not a standard-library wrapper
 // (fmt.Errorf, errors.Join). The name has no package or pointer, the Go form
 // of a TypeScript class name: "errorString" for errors.New.

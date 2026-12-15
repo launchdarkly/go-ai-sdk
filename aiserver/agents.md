@@ -131,7 +131,10 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    on a tool span and `errorType(err)` with `http.response.status_code`
    (`errorStatusCode`) on the others; `Abandon` ends spans ERROR cancelled.
    `errtype.go` holds the naming: registered provider classifiers first,
-   then an `ErrorCode()` (AWS), then the dynamic type name.
+   then the Anthropic, OpenAI and Gemini SDK error types recognized by
+   package path through reflection (`providerErrors`, for calls an
+   application makes itself, with no wire package linked), then an
+   `ErrorCode()` (AWS), then the dynamic type name.
 5. Parse JSON output when `outputFormat` is set (best effort).
 6. Run judges inline, or build `JudgeTasks` when `SkipJudges`. A judge's own
    `outputFormat` is dropped (warned once at resolution; `RunJudge` also drops it
