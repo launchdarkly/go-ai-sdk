@@ -153,7 +153,6 @@ type stub struct {
 	delay   time.Duration
 	panics  bool
 	span    bool
-	noUsage bool // Invoke returns no usage, as a handler that failed before any
 	// before, when set, runs at the start of each Invoke call.
 	before func()
 }
@@ -181,9 +180,6 @@ func (s *stub) handler(provider string) *aiserver.ProviderHandler {
 				case <-ctx.Done():
 					time.Sleep(10 * time.Millisecond)
 				}
-			}
-			if s.noUsage {
-				return aiserver.HandlerResult{Output: s.out}, s.err
 			}
 			return aiserver.HandlerResult{Output: s.out, Usage: map[string]any{"input": 3, "output": 4}}, s.err
 		},

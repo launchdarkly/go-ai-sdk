@@ -222,14 +222,15 @@ func (c *AIConfig) newShadowEval() *shadowEval {
 	return &shadowEval{}
 }
 
-// Invoke runs the config once. variables and history may be nil. Once the
-// served call and its judges succeed, each sampled shadow request of the
-// matched rule or fallthrough runs in the background, or is returned in
-// ProviderResponse.ShadowTasks with SkipShadows. A call that fails, or whose
-// ctx is cancelled or passes its deadline, is tracked as a failure
-// ($ld:ai:generation:error and $ld:ai:duration:total once, plus the
-// $ld:ai:tokens:* it had already spent), and its error is returned
-// unchanged.
+// Invoke runs the config once. variables and history may be nil. A call
+// that fails, or whose ctx is cancelled or passes its deadline, is tracked
+// as a failure ($ld:ai:generation:error and $ld:ai:duration:total once, plus
+// the $ld:ai:tokens:* it had already spent), and its error is returned
+// unchanged. Once the served call and its judges succeed, each sampled
+// shadow request of the matched rule or fallthrough runs in the background,
+// or is returned in ProviderResponse.ShadowTasks with SkipShadows. A shadow
+// follows the same failure rules under $ld:ai-shadow:*, and its handler
+// spans end cancelled when it passes ShadowTimeout.
 func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) (ProviderResponse, error) {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
@@ -278,12 +279,12 @@ func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldconte
 }
 
 // Stream yields chunk events then one done event. Usage is reported and the
-// ctx (conversation id, parent span) is captured when Stream is called. Once
-// the served call and its judges succeed, its shadow requests start in the
-// background before the done event is yielded, or are on the done event's
-// ShadowTasks with SkipShadows. A stream that fails, whose ctx is cancelled,
-// or that the caller stops reading before done is tracked as a failure,
-// with the tokens it had already spent, as Invoke is.
+// ctx (conversation id, parent span) is captured when Stream is called. A
+// stream that fails, whose ctx is cancelled, or that the caller stops
+// reading before done is tracked as a failure, with the tokens it had
+// already spent, as Invoke is. Once the served call and its judges succeed,
+// its shadow requests start in the background before the done event is
+// yielded, or are on the done event's ShadowTasks with SkipShadows.
 func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) iter.Seq2[StreamEvent, error] {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
