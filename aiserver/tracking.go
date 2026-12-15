@@ -92,11 +92,11 @@ type execArgs struct {
 	graphKey  string
 	history   []Message
 	run       bridge.RunOptions
-	// configCall marks a Config Invoke or Stream. Its failed or cancelled
-	// call sends the tokens spent before it failed, and a stream whose
-	// consumer stops reading is tracked as a failure. Judges and graph
-	// nodes leave it false and keep their own rules.
-	configCall bool
+	// failureRules marks a Config Invoke or Stream, or a graph node. Its failed
+	// or cancelled call sends the tokens spent before it failed, and a
+	// stream whose consumer stops reading is tracked as a failure. Judges
+	// leave it false and keep their own rules.
+	failureRules bool
 }
 
 // execResult is one tracked invocation's outcome.
@@ -264,7 +264,7 @@ func spentUsage(raw map[string]any, s *callScope) TokenUsage {
 func (a execArgs) trackFailure(td TrackData, start time.Time, raw map[string]any, s *callScope) {
 	track("$ld:ai:duration:total", a.userCtx, td, float64(time.Since(start).Milliseconds()))
 	track("$ld:ai:generation:error", a.userCtx, td, 1)
-	if a.configCall {
+	if a.failureRules {
 		trackTokens(a.userCtx, td, spentUsage(raw, s))
 	}
 }
@@ -293,7 +293,7 @@ func trackTokens(userCtx ldcontext.Context, td TrackData, u TokenUsage) {
 
 // scope gives a Config call's handler a call scope; other calls get none.
 func (a execArgs) scope(ctx context.Context) (context.Context, *callScope) {
-	if !a.configCall {
+	if !a.failureRules {
 		return ctx, nil
 	}
 	return withCallScope(ctx)
@@ -342,10 +342,9 @@ type streamDone struct {
 
 // executeAndStream yields chunk events; done is filled in after the stream
 // completes. It falls back to Invoke when the handler has no Stream. On a
-// Config call a stream whose consumer stops reading, by breaking out of the
-// loop or panicking in its body, is tracked as a failure with the tokens
-// spent so far; elsewhere (a graph node) an abandoned stream tracks neither
-// success nor error.
+// Config call or a graph node, a stream whose consumer stops reading, by
+// breaking out of the loop or panicking in its body, is tracked as a
+// failure with the tokens spent so far.
 func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Seq2[HandlerStreamEvent, error] {
 	return func(yield func(HandlerStreamEvent, error) bool) {
 		td, req, rec := a.prepare()
@@ -370,7 +369,7 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 				return
 			}
 			if inYield {
-				if a.configCall {
+				if a.failureRules {
 					a.trackFailure(td, start, nil, scope)
 				}
 				return // recover is not called, so the panic continues
@@ -419,7 +418,7 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 			// The handler has returned: it saw yield report false and ended its
 			// spans before the range loop above exited.
 			tracked = true
-			if a.configCall {
+			if a.failureRules {
 				// A handler that has no Stream finished before the consumer
 				// stopped, so its whole usage was spent.
 				a.trackFailure(td, start, rawUsage, scope)

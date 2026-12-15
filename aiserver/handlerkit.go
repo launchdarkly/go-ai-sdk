@@ -338,10 +338,11 @@ func (r *kitHandlerRun) EndOnPanic() {
 }
 
 // Abandon ends every open span with launchdarkly.stream.abandoned=true when
-// the stream consumer stops reading. On a Config call that is the
-// application cancelling the call, so each span also ends ERROR with
-// error.type cancelled and launchdarkly.run.cancelled=true. Elsewhere (a
-// graph node) the status stays UNSET: neither success nor error.
+// the stream consumer stops reading. On a tracked call (Config, a graph
+// node, or a run under handlerkit.WithCallScope) that is the application
+// cancelling the call, so each span also ends ERROR with error.type
+// cancelled and launchdarkly.run.cancelled=true. Elsewhere (a judge) the
+// status stays UNSET: neither success nor error.
 func (r *kitHandlerRun) Abandon() {
 	if r.open[r.Root] {
 		r.Root.SetAttributes(attribute.String("gen_ai.response.model", r.responseModel()))

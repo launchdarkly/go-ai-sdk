@@ -8,6 +8,7 @@ import (
 	"context"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
@@ -85,4 +86,15 @@ var (
 	// from the first classifier that knows the error. Wire packages register
 	// theirs at init, so core never imports a provider SDK.
 	RegisterErrorClassifier, _ = bridge.RegisterErrorClassifier.(func(name string, fn func(error) (errorType string, statusCode int, ok bool)))
+	// WithCallScope marks ctx as one tracked model call for the first
+	// StartHandlerRun under it: that run labels its failures (error.type,
+	// cancelled) and mirrors its usage, which spent returns at any time, so
+	// a runner that tracks its own events can send what a failed call spent.
+	// A native graph node calls it once per node entry.
+	WithCallScope, _ = bridge.WithCallScope.(func(context.Context) (ctx context.Context, spent func() aiserver.TokenUsage))
+	// TrackTokens sends the $ld:ai:tokens:* events for u, skipping zeros.
+	TrackTokens, _ = bridge.TrackTokens.(func(ldcontext.Context, aiserver.TrackData, aiserver.TokenUsage))
+	// FailureAttributes are the error.type (and http.response.status_code,
+	// or launchdarkly.run.cancelled) attributes of a span ended by err.
+	FailureAttributes, _ = bridge.FailureAttributes.(func(context.Context, error) []attribute.KeyValue)
 )

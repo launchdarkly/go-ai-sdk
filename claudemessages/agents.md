@@ -69,7 +69,7 @@ one `execute_tool <name>` span per tool call, siblings under the `invoke_agent` 
 concatenated. A stream consumer that stops iterating marks every open span
 `launchdarkly.stream.abandoned`; on a `Config` call that is a cancellation, so
 they also end ERROR with `error.type` `cancelled` and
-`launchdarkly.run.cancelled=true` (a graph node leaves the status unset). A
+`launchdarkly.run.cancelled=true` (graph nodes too; a judge leaves the status unset). A
 turn that fails or is abandoned after `message_start` adds the input usage it
 reported to the root, so a failed `Config` call reports those tokens as spent.
 

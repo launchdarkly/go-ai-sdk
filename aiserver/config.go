@@ -215,7 +215,7 @@ func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldconte
 	}
 	res, err := executeAndTrack(ctx, execArgs{
 		configKey: c.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: userCtx, handler: c.wrapHandler(r.handler),
-		userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, configCall: true,
+		userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, failureRules: true,
 	})
 	if err != nil {
 		return ProviderResponse{}, err
@@ -253,7 +253,7 @@ func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldconte
 		var done streamDone
 		for ev, err := range executeAndStream(ctx, execArgs{
 			configKey: c.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: userCtx, handler: c.wrapHandler(r.handler),
-			userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, configCall: true,
+			userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, failureRules: true,
 		}, &done) {
 			if err != nil {
 				yield(StreamEvent{}, err)

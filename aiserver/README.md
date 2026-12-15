@@ -92,7 +92,12 @@ passes during `Invoke` or `Stream`, or you stop reading a stream), sends
 reported usage and then failed, or an agent run whose first model turn
 succeeded and whose second failed. A failure before any usage sends no token
 events. The error still returns to you unchanged. A shadow follows the same
-rules on its `$ld:ai-shadow:*` events; judges do not.
+rules on its `$ld:ai-shadow:*` events, and so does every graph node, in
+`Graph(...)` and in the native runners (`ToClaudeAgents`, `ToOpenAIAgents`,
+`ToLangGraph`); judges do not. Graph-level events are unchanged: a failed run
+sends `$ld:ai:graph:invocation_failure`, and a graph stream you stop reading
+reports neither graph outcome, though the node you stopped reports its own
+cancelled failure. A failed graph span carries `error.type` as well.
 
 The root span ends ERROR and carries the usage spent so far. A cancelled call
 has `error.type` `cancelled` and `launchdarkly.run.cancelled=true`; any other

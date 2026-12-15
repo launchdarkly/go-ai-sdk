@@ -831,8 +831,14 @@ func TestGraphSpanStatusOnEveryPath(t *testing.T) {
 		if s := graphSpan(t, exp); s.Status.Code != codes.Unset || s.EndTime.IsZero() || !spanAbandoned(s) {
 			t.Errorf("graph span status=%v abandoned=%v", s.Status.Code, spanAbandoned(s))
 		}
-		if len(f.events("$ld:ai:graph:invocation_failure")) != 0 || len(f.events("$ld:ai:generation:error")) != 0 {
-			t.Error("a consumer panic was tracked as a failure")
+		// The graph-level outcome is unchanged: abandonment is neither success
+		// nor failure. The node the consumer stopped reading is a cancelled
+		// call, so it reports its own failure, as a Config stream does.
+		if len(f.events("$ld:ai:graph:invocation_failure")) != 0 || len(f.events("$ld:ai:graph:invocation_success")) != 0 {
+			t.Error("a consumer panic tracked a graph outcome")
+		}
+		if len(f.events("$ld:ai:generation:error")) != 1 {
+			t.Errorf("node generation:error tracked %d times, want 1", len(f.events("$ld:ai:generation:error")))
 		}
 	})
 }

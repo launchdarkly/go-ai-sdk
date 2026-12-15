@@ -108,16 +108,22 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
 4. Tracked execution: mint `TrackData`, wrap tools (trajectory recorder inside
    the `$ld:ai:tool_call` wrapper), inject `variables.ldContext` and `__ld`,
    call the handler, track duration, success/error and tokens. A `Config`
-   call (`execArgs.configCall`) gives the handler a `callScope` in its
+   call or a graph node (`execArgs.failureRules`) gives the handler a `callScope` in its
    `ctx`; the first `kitHandlerRun` started under it claims it and copies
    every usage it accumulates there. A failed or cancelled call
    (`trackFailure`) sends duration and `generation:error` once, then the
    tokens it spent: the usage the handler returned with its error, else the
    scope's. A stream whose consumer stops reading (breaks out, or panics in
    its loop body) is tracked the same way. A handler panic is tracked as an
-   error and re-raised. Judges and graph nodes run without a scope and keep
-   the old rules: no tokens on failure, and an abandoned stream tracks
-   nothing.
+   error and re-raised. Judges run without a scope and keep the old rules:
+   no tokens on failure, and an abandoned stream tracks nothing. Native
+   graph runners (`claudeagents`, `openaiagents`, `langchainagents`) track
+   their own node events, so each node entry opens its run under
+   `handlerkit.WithCallScope` and, on failure, sends `spent()` with
+   `handlerkit.TrackTokens`. Graph-level events are unchanged: a failed run
+   sends `$ld:ai:graph:invocation_failure` and an abandoned one neither
+   outcome; the graph span of a failed run carries `error.type` too
+   (`handlerkit.FailureAttributes`).
    On a run that holds a scope the kit labels every span it ends with an
    error: `error.type` `cancelled` and `launchdarkly.run.cancelled=true`
    when `isCancelled` (the error wraps `context.Canceled` or

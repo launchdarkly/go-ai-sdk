@@ -42,4 +42,10 @@ func init() {
 	bridge.GraphUserContext = func(d *GraphDefinition) ldcontext.Context { return d.userCtx }
 	bridge.TrackNativeTool = (*NativeTool).trackCall
 	bridge.RegisterErrorClassifier = kitRegisterErrorClassifier
+	bridge.WithCallScope = func(ctx context.Context) (context.Context, func() TokenUsage) {
+		ctx, s := withCallScope(ctx)
+		return ctx, func() TokenUsage { return spentUsage(nil, s) }
+	}
+	bridge.TrackTokens = trackTokens
+	bridge.FailureAttributes = failureAttributes
 }
