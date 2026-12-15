@@ -42,6 +42,12 @@ const (
 
 var errShadowTimeout = errors.New("timeout")
 
+// shadowCancelGrace is how long a timed-out or cancelled shadow waits for its
+// handler to return, so usage the handler records as it stops still reaches
+// the call's spent tokens. A handler that ignores its ctx is abandoned after
+// it.
+const shadowCancelGrace = time.Second
+
 // ShadowTask is everything needed to run and track one sampled shadow
 // request. Running it evaluates no flag except the shadow's judges. It
 // survives a JSON round trip.
@@ -460,7 +466,8 @@ func shadowValue(cfg AiConfig, meta VariationMeta) ldvalue.Value {
 
 // withDeadline makes the handler fail with errShadowTimeout once timeout
 // passes, so the normal tracking path records the timeout once. A late
-// result is discarded.
+// result is discarded. Once ctx is done it waits up to shadowCancelGrace for
+// the handler to return, so the tokens it spent are tracked.
 func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 	invoke := func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
 		ctx, cancel := context.WithTimeoutCause(ctx, timeout, errShadowTimeout)
@@ -486,6 +493,12 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 			}
 			return o.res, o.err
 		case <-ctx.Done():
+			grace := time.NewTimer(shadowCancelGrace)
+			defer grace.Stop()
+			select {
+			case <-done:
+			case <-grace.C:
+			}
 			return HandlerResult{}, context.Cause(ctx)
 		}
 	}

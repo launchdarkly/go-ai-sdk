@@ -302,7 +302,7 @@ result, err := aiserver.RunShadow(ctx, <-queue, handlers) // shadow failures are
 
 | Option | Meaning |
 | --- | --- |
-| `ShadowTimeout` | How long each shadow's handler may run before it is tracked as an error with `Error: "timeout"`. Zero means 30 seconds; a negative value makes `Invoke` and `Stream` return an error. |
+| `ShadowTimeout` | How long each shadow's handler may run before it is tracked as an error with `Error: "timeout"`. The handler then gets up to a second to return, so the tokens it had spent are sent as `$ld:ai-shadow:tokens:*`. Zero means 30 seconds; a negative value makes `Invoke` and `Stream` return an error. |
 | `SkipShadows` | Run shadows yourself. `Invoke` returns a `ShadowTask` per sampled shadow in `ProviderResponse.ShadowTasks`, and `Stream` puts them on its done event's `ShadowTasks`; both are empty when no shadow was sampled, and nothing runs in the background. A `ShadowTask` survives `encoding/json`, including unmodeled variation fields, and carries the caller's conversation id. |
 
 `RunShadow` runs and tracks one task under exactly the task's conversation id, then runs the
