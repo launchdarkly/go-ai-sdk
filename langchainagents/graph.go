@@ -109,11 +109,11 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
 	}
 	r := &graphRun{
-		g: g, variables: co.Variables, runID: uuid.NewString(),
+		g: g, variables: co.Variables,
 		userCtx: g.opts.Context, tracking: g.opts.Context.IsDefined(),
 	}
 	r.graphTD = handlerkit.GraphTrackData(def)
-	r.graphTD.RunID = r.runID
+	r.graphTD.RunID = uuid.NewString()
 
 	// Nodes run without a handler, so the run binds the process default
 	// (Configure) itself, as an invocation.
@@ -131,6 +131,7 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 	response, err := r.run(spanCtx, input, co.History)
 	r.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		r.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
@@ -152,10 +153,9 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 type graphRun struct {
 	g         *LangGraph
 	variables map[string]any
-	runID     string
 	userCtx   ldcontext.Context
 	tracking  bool
-	graphTD   aiserver.TrackData
+	graphTD   aiserver.TrackData // carries the graph run id; each node entry mints its own
 
 	path  []string
 	usage kitbase.SpanUsage
@@ -279,7 +279,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			return r.fail(fmt.Errorf("%w (%d)", ErrRecursionLimit, recursionLimit))
 		}
 		r.visit(n)
-		td := handlerkit.NodeTrackData(n, r.g.def.Key, r.runID)
+		// Each entry is its own model call, so it is tracked as its own run.
+		td := handlerkit.NodeTrackData(n, r.g.def.Key, uuid.NewString())
 		start := time.Now()
 		cfg := langchainwire.ModelConfig(n.Config)
 
@@ -290,7 +291,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: r.variables}, aiserver.ModeAgent).System
 		// A node opens no root span: its spans nest under the graph span, and
 		// its $ld:ai:graph:node event names it.
-		span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
+		scoped, spent := handlerkit.WithCallScope(ctx) // the node's spans label its failure; spent is what it cost
+		span := handlerkit.StartHandlerRun(scoped, kitbase.HandlerSpanOptions{
 			Tracer: PackageName, System: langchainwire.GenAISystem, ProviderName: langchainwire.SpanProviderName(cfg), Operation: operation,
 			RequestModel: cfg.Model.Name, NoRoot: true,
 		}, aiserver.HandlerRequest{}, promptOf(system, in))
@@ -309,6 +311,7 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			span.Fail(err)
 			if r.tracking {
 				aiserver.Track("$ld:ai:generation:error", r.userCtx, td, 1)
+				handlerkit.TrackTokens(r.userCtx, td, spent()) // tokens spent before the node failed
 			}
 			r.handoff(n, "$ld:ai:graph:handoff_failure")
 			return r.fail(err)
@@ -362,7 +365,7 @@ func (r *graphRun) agent(ctx context.Context, n *aiserver.GraphNode, cfg aiserve
 	tools, exec := r.tools(n, handlers, span)
 	return &reactAgent{
 		model: model, tools: tools, exec: exec, system: system, run: span,
-		opts: langchainwire.CallOptions(cfg.Model.Parameters), modelName: cfg.Model.Name,
+		opts: langchainwire.ModelCallOptions(cfg), modelName: cfg.Model.Name,
 	}, nil
 }
 

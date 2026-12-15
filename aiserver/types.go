@@ -217,13 +217,17 @@ type HandlerRequest struct {
 }
 
 // HandlerResult is `{ output?, usage? }`. Output is a string, or a decoded
-// JSON value for first-class structured output.
+// JSON value for first-class structured output. An InvokeFunc that fails
+// after the provider billed tokens may return Usage with its error; a
+// Config call then sends those tokens beside the error event.
 type HandlerResult struct {
 	Output any
 	Usage  map[string]any
 }
 
 // HandlerStreamEvent is a handler's stream item: Type "chunk" or "done".
+// The item that carries a stream's error may set Usage to the tokens spent
+// before it failed; a Config call then sends them beside the error event.
 type HandlerStreamEvent struct {
 	Type   EventType
 	Text   string

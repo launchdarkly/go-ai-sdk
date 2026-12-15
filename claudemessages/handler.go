@@ -245,8 +245,13 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	for step := range maxSteps + 1 {
 		chat := r.StartChat(model)
 		msg, stopped, terr := h.turn(r.Context(), params, onText)
-		if stopped {
+		if stopped || terr != nil {
+			// A stream reports input usage when it starts, so a turn that fails
+			// or is abandoned part way has already spent tokens.
 			usage.Add(msg.Usage)
+			r.AddUsage(kitbase.Partial(anthropicwire.SpanUsage(msg.Usage)))
+		}
+		if stopped {
 			r.Abandon()
 			return "", usage, true, nil
 		}

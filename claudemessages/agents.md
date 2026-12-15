@@ -66,8 +66,12 @@ Loop: at most 10 provider turns (the JS and Python bound). One `chat <model>` sp
 one `execute_tool <name>` span per tool call, siblings under the `invoke_agent` root
 (`gen_ai.operation.name = invoke_agent`). The blocking output is the last response's text; the stream's
 `done` output and the streamed root's `gen_ai.completion.0.content` are every turn's text
-concatenated. A stream consumer that stops iterating marks the root
-`launchdarkly.stream.abandoned` and leaves its status unset.
+concatenated. A stream consumer that stops iterating marks every open span
+`launchdarkly.stream.abandoned`; on a `Config` call that is a cancellation, so
+they also end ERROR with `error.type` `cancelled` and
+`launchdarkly.run.cancelled=true` (graph nodes too; a judge leaves the status unset). A
+turn that fails or is abandoned after `message_start` adds the input usage it
+reported to the root, so a failed `Config` call reports those tokens as spent.
 
 ## OTel setup
 

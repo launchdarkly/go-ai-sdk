@@ -225,7 +225,11 @@ func (c *AIConfig) newShadowEval() *shadowEval {
 // Invoke runs the config once. variables and history may be nil. Once the
 // served call and its judges succeed, each sampled shadow request of the
 // matched rule or fallthrough runs in the background, or is returned in
-// ProviderResponse.ShadowTasks with SkipShadows.
+// ProviderResponse.ShadowTasks with SkipShadows. A call that fails, or whose
+// ctx is cancelled or passes its deadline, is tracked as a failure
+// ($ld:ai:generation:error and $ld:ai:duration:total once, plus the
+// $ld:ai:tokens:* it had already spent), and its error is returned
+// unchanged.
 func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) (ProviderResponse, error) {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
@@ -243,7 +247,7 @@ func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldconte
 	}
 	res, err := executeAndTrack(ctx, execArgs{
 		configKey: c.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: userCtx, handler: c.wrapHandler(r.handler),
-		userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts,
+		userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, failureRules: true,
 	})
 	if err != nil {
 		return ProviderResponse{}, err
@@ -277,7 +281,9 @@ func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldconte
 // ctx (conversation id, parent span) is captured when Stream is called. Once
 // the served call and its judges succeed, its shadow requests start in the
 // background before the done event is yielded, or are on the done event's
-// ShadowTasks with SkipShadows.
+// ShadowTasks with SkipShadows. A stream that fails, whose ctx is cancelled,
+// or that the caller stops reading before done is tracked as a failure,
+// with the tokens it had already spent, as Invoke is.
 func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) iter.Seq2[StreamEvent, error] {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
@@ -299,7 +305,7 @@ func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldconte
 		var done streamDone
 		for ev, err := range executeAndStream(ctx, execArgs{
 			configKey: c.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: userCtx, handler: c.wrapHandler(r.handler),
-			userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts,
+			userInput: userInput, tools: r.tools, variables: variables, history: history, run: c.opts, failureRules: true,
 		}, &done) {
 			if err != nil {
 				yield(StreamEvent{}, err)

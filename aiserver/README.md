@@ -77,11 +77,41 @@ for ev, err := range cfg.Stream(ctx, "Hello", userCtx) {
 }
 ```
 
-Breaking out of the loop abandons the stream: spans are marked
-`launchdarkly.stream.abandoned` and neither a success nor an error is tracked.
-A handler that panics is tracked as a generation error (and a graph run as a
-failure) before the panic continues to your code; a panic in your own loop
-body counts as abandonment.
+Breaking out of the loop, or panicking in its body, stops the stream, and the
+call counts as cancelled: it is tracked as a failure (below), and its spans are
+marked `launchdarkly.stream.abandoned` as well. Drain to the `done` event for a
+success. A handler that panics is tracked as a generation error (and a graph
+run as a failure) before the panic continues to your code.
+
+### Failed and cancelled calls
+
+A call that fails, or that you cancel (its `ctx` is cancelled or its deadline
+passes during `Invoke` or `Stream`, or you stop reading a stream), sends
+`$ld:ai:generation:error` and `$ld:ai:duration:total` once each, plus the
+`$ld:ai:tokens:*` events for the tokens it had already spent: a stream that
+reported usage and then failed, or an agent run whose first model turn
+succeeded and whose second failed. A failure before any usage sends no token
+events. The error still returns to you unchanged. A shadow follows the same
+rules on its `$ld:ai-shadow:*` events, and so does every graph node, in
+`Graph(...)` and in the native runners (`ToClaudeAgents`, `ToOpenAIAgents`,
+`ToLangGraph`); judges do not. Graph-level events are unchanged: a failed run
+sends `$ld:ai:graph:invocation_failure`, and a graph stream you stop reading
+reports neither graph outcome, though the node you stopped reports its own
+cancelled failure. A failed graph span carries `error.type` as well.
+
+The root span ends ERROR and carries the usage spent so far. A cancelled call
+has `error.type` `cancelled` and `launchdarkly.run.cancelled=true`; any other
+failure has `error.type` set to the error's type, and
+`http.response.status_code` when the error carries one. Anthropic and OpenAI
+API errors are named like the TypeScript and Python SDKs name them
+(`RateLimitError` for a 429, `BadRequestError` for a 400, and so on), Gemini
+API errors `ApiError`, AWS errors by their error code (`ThrottlingException`),
+and any other error by its Go type name without package or pointer
+(`errorString` for `errors.New`, seen through `fmt.Errorf` wrapping).
+
+A handler you build with `CreateHandler` reports the tokens a failed call spent
+by returning `HandlerResult.Usage` with its error, or, from `Stream`, by putting
+`Usage` on the item that carries the error.
 
 ### Multi-agent graph
 
