@@ -35,7 +35,6 @@ func TestShadowTimeoutSendsSpentTokens(t *testing.T) {
 	}
 	handlers := []*aiserver.ProviderHandler{j.a.handler("OpenAI"), spent, j.judge.handler("JudgeCo")}
 	invokeAndWait(t, config(handlers, 30*time.Millisecond))
-	time.Sleep(20 * time.Millisecond) // the handler ends its spans after the deadline returns
 
 	for ev, want := range map[string]float64{
 		"$ld:ai-shadow:tokens:total": 5, "$ld:ai-shadow:tokens:input": 3, "$ld:ai-shadow:tokens:output": 2,
@@ -68,5 +67,38 @@ func TestShadowTimeoutSendsSpentTokens(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no shadow root span")
+	}
+}
+
+// A shadow handler that reports a turn's usage only once it sees the
+// timeout still has those tokens tracked: the timeout waits for it to
+// return.
+func TestShadowTimeoutWaitsForUsageReportedOnCancel(t *testing.T) {
+	f := installJudged(t, 0, false)
+	j := newJudged()
+	late := &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: "Anthropic", Mode: aiserver.ModeMessages},
+		Invoke: func(ctx context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			r := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/test", Name: "shadow.run", System: "test"}, req, handlerkit.ComposePrompt(req, aiserver.ModeMessages))
+			chat := r.StartChat("m")
+			<-ctx.Done()
+			time.Sleep(20 * time.Millisecond) // the provider's final usage arrives after the cancel
+			r.EndChat(chat, "m", kitbase.SpanUsage{Input: 7, Output: 1}, "")
+			err := fmt.Errorf("provider call: %w", ctx.Err())
+			r.Fail(err)
+			return aiserver.HandlerResult{}, err
+		},
+	}
+	handlers := []*aiserver.ProviderHandler{j.a.handler("OpenAI"), late, j.judge.handler("JudgeCo")}
+	invokeAndWait(t, config(handlers, 30*time.Millisecond))
+
+	for ev, want := range map[string]float64{
+		"$ld:ai-shadow:tokens:total": 8, "$ld:ai-shadow:tokens:input": 7, "$ld:ai-shadow:tokens:output": 1,
+		"$ld:ai-shadow:generation:error": 1,
+	} {
+		got := f.metrics(ev)
+		if len(got) != 1 || got[0].metric != want {
+			t.Errorf("%s = %v, want one event of %v", ev, got, want)
+		}
 	}
 }
