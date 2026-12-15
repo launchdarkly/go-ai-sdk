@@ -24,8 +24,8 @@ var rootSurface = []string{
 	"JudgeResult", "JudgeRunResult", "JudgeTask", "LDClient", "Message", "Mode", "ModeAgent", "ModeMessages",
 	"Model", "NativeGraphRunner", "NativeTool", "NewCallOptions", "NewRegistry", "PackageName",
 	"PackageVersion", "ParseTemplate", "ProviderHandler", "ProviderResponse", "ProvidesFor", "Registry",
-	"RegistryEntries", "ResolveGraph", "RouteResult", "RunJudge", "RunNodeOptions", "SDKOptions", "SetLogger",
-	"Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
+	"RegistryEntries", "ResolveGraph", "RouteResult", "RunJudge", "RunNodeOptions", "RunShadow", "SDKOptions", "SetLogger",
+	"ShadowResult", "ShadowTask", "ShadowVariables", "Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
 	"ToolResultString", "Track", "TrackData", "TraverseVisitor", "VariationMeta", "WithConversationID",
 	"WithHistory", "WithVariables",
 }
@@ -77,16 +77,24 @@ func TestRootSurfaceIsPinned(t *testing.T) {
 	}
 }
 
-// No experimental name (shadow requests) leaks onto the root.
+// promotedShadowNames are the shadow requests names now on the root. The
+// deprecated experimental/shadowrequests package keeps them as aliases.
+var promotedShadowNames = []string{"RunShadow", "ShadowResult", "ShadowTask", "ShadowVariables"}
+
+// No experimental-only name (the deprecated shadow requests wrappers) leaks
+// onto the root.
 func TestNoExperimentalNameOnRoot(t *testing.T) {
 	root := exportedNames(t, "*.go")
 	experimental := exportedNames(t, "../experimental/shadowrequests/*.go")
-	for _, must := range []string{"ShadowConfig", "RunShadow"} {
+	for _, must := range []string{"ShadowConfig", "ShadowAIConfig", "ShadowOptions"} {
 		if !slices.Contains(experimental, must) {
 			t.Fatalf("experimental surface lost %s; the leak check would be vacuous", must)
 		}
 	}
 	for _, n := range experimental {
+		if slices.Contains(promotedShadowNames, n) {
+			continue
+		}
 		if slices.Contains(root, n) {
 			t.Errorf("experimental name %s is on the aiserver root", n)
 		}

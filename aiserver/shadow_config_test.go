@@ -1,0 +1,1195 @@
+package aiserver_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"iter"
+	"log/slog"
+	"math"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+	"github.com/launchdarkly/go-sdk-common/v3/ldreason"
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
+	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
+)
+
+type trackedEvent struct {
+	event  string
+	metric float64
+	data   map[string]any
+}
+
+// shadowLD is an LD client double with JSONVariationDetail.
+type shadowLD struct {
+	mu             sync.Mutex
+	value          any
+	values         map[string]any // per flag key, ahead of value
+	reason         ldreason.EvaluationReason
+	variationCalls int
+	detailCalls    int
+	tracks         []trackedEvent
+}
+
+func (f *shadowLD) JSONVariation(key string, _ ldcontext.Context, def ldvalue.Value) (ldvalue.Value, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.variationCalls++
+	if v, ok := f.values[key]; ok {
+		return ldvalue.FromJSONMarshal(v), nil
+	}
+	if f.value == nil {
+		return def, nil
+	}
+	return ldvalue.FromJSONMarshal(f.value), nil
+}
+
+func (f *shadowLD) JSONVariationDetail(_ string, _ ldcontext.Context, def ldvalue.Value) (ldvalue.Value, ldreason.EvaluationDetail, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detailCalls++
+	v := def
+	if f.value != nil {
+		v = ldvalue.FromJSONMarshal(f.value)
+	}
+	return v, ldreason.NewEvaluationDetail(v, 0, f.reason), nil
+}
+
+func (f *shadowLD) TrackMetric(event string, _ ldcontext.Context, m float64, data ldvalue.Value) error {
+	var d map[string]any
+	_ = json.Unmarshal([]byte(data.JSONString()), &d)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tracks = append(f.tracks, trackedEvent{event, m, d})
+	return nil
+}
+func (f *shadowLD) Flush()       {}
+func (f *shadowLD) Close() error { return nil }
+
+// events returns the shadow's events ($ld:ai-shadow:*) or the served call's
+// ($ld:ai:*, usage events aside).
+func (f *shadowLD) events(shadow bool) []trackedEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prefix := "$ld:ai:"
+	if shadow {
+		prefix = "$ld:ai-shadow:"
+	}
+	var out []trackedEvent
+	for _, t := range f.tracks {
+		if strings.HasPrefix(t.event, prefix) && !strings.HasPrefix(t.event, "$ld:ai:sdk:") {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (f *shadowLD) usage() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, t := range f.tracks {
+		if t.event == "$ld:ai:sdk:usage" {
+			out = append(out, t.data["helper"].(string))
+		}
+	}
+	return out
+}
+
+// plainLD has no JSONVariationDetail.
+type plainLD struct{ f *shadowLD }
+
+func (p plainLD) JSONVariation(k string, c ldcontext.Context, d ldvalue.Value) (ldvalue.Value, error) {
+	return p.f.JSONVariation(k, c, d)
+}
+func (p plainLD) TrackMetric(e string, c ldcontext.Context, m float64, d ldvalue.Value) error {
+	return p.f.TrackMetric(e, c, m, d)
+}
+func (p plainLD) Flush()       {}
+func (p plainLD) Close() error { return nil }
+
+var shadowUser = ldcontext.New("user-123")
+
+func future() float64 { return float64(time.Now().Add(time.Hour).UnixMilli()) }
+
+func entry(id string) map[string]any {
+	return map[string]any{"id": id, "variationKey": "claude-candidate", "samplingRate": 1.0,
+		"endsAt": future(), "ownerKind": "member", "ownerId": "m-1"}
+}
+
+func candidate() map[string]any {
+	return map[string]any{
+		"_ldMeta":            map[string]any{"enabled": true, "variationKey": "claude-candidate", "version": 7, "mode": "completion"},
+		"model":              map[string]any{"name": "claude"},
+		"provider":           map[string]any{"name": "Anthropic"},
+		"instructions":       "candidate",
+		"tools":              map[string]any{"search": map[string]any{"name": "search", "type": "function", "parameters": map[string]any{}}},
+		"judgeConfiguration": map[string]any{"judges": []any{map[string]any{"key": "judge", "samplingRate": 0.0}}},
+	}
+}
+
+func served(shadows map[string]any) map[string]any {
+	return map[string]any{
+		"_ldMeta":      map[string]any{"enabled": true, "variationKey": "gpt-main", "version": 4, "mode": "completion"},
+		"model":        map[string]any{"name": "gpt-5"},
+		"provider":     map[string]any{"name": "OpenAI"},
+		"instructions": "be helpful",
+		"shadowConfiguration": map[string]any{
+			"shadows":    shadows,
+			"variations": map[string]any{"claude-candidate": candidate()},
+		},
+	}
+}
+
+func fallthroughPayload() map[string]any {
+	return served(map[string]any{"fallthrough": []any{entry("shadow-1")}})
+}
+
+// stub is a recording handler.
+type stub struct {
+	mu      sync.Mutex
+	calls   []aiserver.HandlerRequest
+	streams int
+	out     string
+	err     error
+	delay   time.Duration
+	panics  bool
+	span    bool
+	noUsage bool // Invoke returns no usage, as a handler that failed before any
+	// before, when set, runs at the start of each Invoke call.
+	before func()
+}
+
+func (s *stub) handler(provider string) *aiserver.ProviderHandler {
+	return &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: provider, Mode: aiserver.ModeMessages},
+		Invoke: func(ctx context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			s.mu.Lock()
+			s.calls = append(s.calls, req)
+			s.mu.Unlock()
+			if s.before != nil {
+				s.before()
+			}
+			if s.span {
+				run := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/test", Name: "test.run", System: "test"}, req, handlerkit.ComposePrompt(req, aiserver.ModeMessages))
+				defer run.Finish("", s.out)
+			}
+			if s.panics {
+				panic("shadow exploded")
+			}
+			if s.delay > 0 {
+				select {
+				case <-time.After(s.delay):
+				case <-ctx.Done():
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if s.noUsage {
+				return aiserver.HandlerResult{Output: s.out}, s.err
+			}
+			return aiserver.HandlerResult{Output: s.out, Usage: map[string]any{"input": 3, "output": 4}}, s.err
+		},
+		Stream: func(context.Context, aiserver.HandlerRequest) iter.Seq2[aiserver.HandlerStreamEvent, error] {
+			s.mu.Lock()
+			s.streams++
+			s.mu.Unlock()
+			return func(yield func(aiserver.HandlerStreamEvent, error) bool) {
+				if s.err != nil {
+					yield(aiserver.HandlerStreamEvent{}, s.err)
+					return
+				}
+				if yield(aiserver.HandlerStreamEvent{Type: aiserver.EventChunk, Text: s.out}, nil) {
+					yield(aiserver.HandlerStreamEvent{Type: aiserver.EventDone, Usage: map[string]any{"input": 3, "output": 4}}, nil)
+				}
+			}
+		},
+	}
+}
+
+func (s *stub) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func (s *stub) last() aiserver.HandlerRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[len(s.calls)-1]
+}
+
+func install(t *testing.T, value any, reason ldreason.EvaluationReason) *shadowLD {
+	t.Helper()
+	f := &shadowLD{value: value, reason: reason}
+	installClient(t, f)
+	return f
+}
+
+func installClient(t *testing.T, c aiserver.LDClient) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := aiserver.InitWithClient(ctx, c, aiserver.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		bridge.WaitShadows()
+		_ = aiserver.Shutdown(ctx)
+	})
+}
+
+type pair struct{ a, b *stub }
+
+func newPair() pair { return pair{&stub{out: "served"}, &stub{out: "shadow"}} }
+
+func (p pair) handlers() []*aiserver.ProviderHandler {
+	return []*aiserver.ProviderHandler{p.a.handler("OpenAI"), p.b.handler("Anthropic")}
+}
+
+// config is aiserver.Config on the "cfg" flag. A shadowTimeout of zero means
+// the default.
+func config(handlers []*aiserver.ProviderHandler, shadowTimeout time.Duration) *aiserver.AIConfig {
+	return aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: handlers, ShadowTimeout: shadowTimeout})
+}
+
+// deferredConfig is config with SkipShadows, so Invoke returns the tasks.
+func deferredConfig(handlers []*aiserver.ProviderHandler, shadowTimeout time.Duration) *aiserver.AIConfig {
+	return aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: handlers, ShadowTimeout: shadowTimeout, SkipShadows: true})
+}
+
+// runShadow is aiserver.RunShadow for a task that can be run, so its error is
+// always nil.
+func runShadow(t *testing.T, ctx context.Context, task aiserver.ShadowTask, handlers []*aiserver.ProviderHandler) aiserver.ShadowResult {
+	t.Helper()
+	res, err := aiserver.RunShadow(ctx, task, handlers)
+	if err != nil || res == nil {
+		t.Fatalf("RunShadow: result %v, err %v", res, err)
+	}
+	return *res
+}
+
+func invokeAndWait(t *testing.T, s *aiserver.AIConfig, opts ...aiserver.CallOption) aiserver.ProviderResponse {
+	t.Helper()
+	resp, err := s.Invoke(context.Background(), "hello", shadowUser, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.WaitShadows()
+	return resp
+}
+
+func withoutRunID(events []trackedEvent) []trackedEvent {
+	out := make([]trackedEvent, len(events))
+	for i, e := range events {
+		d := map[string]any{}
+		for k, v := range e.data {
+			if k != "runId" {
+				d[k] = v
+			}
+		}
+		m := e.metric
+		if e.event == "$ld:ai:duration:total" || e.event == "$ld:ai-shadow:duration:total" {
+			m = 0
+		}
+		out[i] = trackedEvent{e.event, m, d}
+	}
+	return out
+}
+
+func TestShadowConfigurationNeverReachesAHandler(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	for _, req := range []aiserver.HandlerRequest{p.a.last(), p.b.last()} {
+		if _, ok := req.Config.Raw["shadowConfiguration"]; ok {
+			t.Fatal("shadowConfiguration reached a handler")
+		}
+	}
+}
+
+func TestPrimaryFailureStartsNoShadows(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	p.a.err = errors.New("served failed")
+	s := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()})
+	if _, err := s.Invoke(context.Background(), "hello", shadowUser); err == nil {
+		t.Fatal("want the served error")
+	}
+	for _, err := range s.Stream(context.Background(), "hello", shadowUser) {
+		_ = err
+	}
+	bridge.WaitShadows()
+	if p.b.count() != 0 {
+		t.Fatal("a shadow ran after the served call failed")
+	}
+}
+
+func TestDisabledPrimaryFailsLikeConfig(t *testing.T) {
+	value := fallthroughPayload()
+	value["_ldMeta"].(map[string]any)["enabled"] = false
+	install(t, value, ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	_, err := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", shadowUser)
+	if !errors.Is(err, aiserver.ErrConfigDisabled) || p.b.count() != 0 {
+		t.Fatalf("err %v, shadow calls %d", err, p.b.count())
+	}
+}
+
+func TestMalformedConfigurationIsIgnored(t *testing.T) {
+	cases := map[string]any{
+		"not an object":  "nope",
+		"shadows list":   map[string]any{"shadows": []any{}, "variations": map[string]any{}},
+		"slot not list":  map[string]any{"shadows": map[string]any{"fallthrough": "x"}, "variations": map[string]any{"claude-candidate": candidate()}},
+		"entry no id":    map[string]any{"shadows": map[string]any{"fallthrough": []any{map[string]any{"variationKey": "claude-candidate", "samplingRate": 1.0, "endsAt": future()}}}, "variations": map[string]any{"claude-candidate": candidate()}},
+		"string rate":    map[string]any{"shadows": map[string]any{"fallthrough": []any{map[string]any{"id": "s", "variationKey": "claude-candidate", "samplingRate": "1", "endsAt": future()}}}, "variations": map[string]any{"claude-candidate": candidate()}},
+		"no endsAt":      map[string]any{"shadows": map[string]any{"fallthrough": []any{map[string]any{"id": "s", "variationKey": "claude-candidate", "samplingRate": 1.0}}}, "variations": map[string]any{"claude-candidate": candidate()}},
+		"entry not obj":  map[string]any{"shadows": map[string]any{"fallthrough": []any{"x"}}, "variations": map[string]any{"claude-candidate": candidate()}},
+		"bad variation":  map[string]any{"shadows": map[string]any{"fallthrough": []any{entry("s")}}, "variations": map[string]any{"claude-candidate": map[string]any{"_ldMeta": map[string]any{"enabled": true}}}},
+		"variations nil": map[string]any{"shadows": map[string]any{"fallthrough": []any{entry("s")}}},
+	}
+	for name, configuration := range cases {
+		t.Run(name, func(t *testing.T) {
+			value := fallthroughPayload()
+			value["shadowConfiguration"] = configuration
+			install(t, value, ldreason.NewEvalReasonFallthrough())
+			p := newPair()
+			resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+			if resp.Response != "served" || p.b.count() != 0 {
+				t.Fatalf("response %v, shadow calls %d", resp.Response, p.b.count())
+			}
+		})
+	}
+}
+
+func TestEvaluatesOnceWithJSONVariationDetail(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: newPair().handlers()}))
+	if f.detailCalls != 1 || f.variationCalls != 0 {
+		t.Fatalf("detail %d, variation %d", f.detailCalls, f.variationCalls)
+	}
+}
+
+func TestClientWithoutDetailEvaluatesOnceAndRunsNoShadows(t *testing.T) {
+	f := &shadowLD{value: fallthroughPayload(), reason: ldreason.NewEvalReasonFallthrough()}
+	installClient(t, plainLD{f})
+	p := newPair()
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	if resp.Response != "served" || p.b.count() != 0 || f.variationCalls != 1 {
+		t.Fatalf("response %v, shadow %d, variation calls %d", resp.Response, p.b.count(), f.variationCalls)
+	}
+}
+
+func TestRuleMatchUsesOnlyThatRule(t *testing.T) {
+	value := served(map[string]any{"r1": []any{entry("rule-shadow")}, "fallthrough": []any{entry("ft-shadow")}})
+	f := install(t, value, ldreason.NewEvalReasonRuleMatch(0, "r1"))
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	ev := f.events(true)
+	if p.b.count() != 1 || len(ev) == 0 || ev[0].data["shadowRequestId"] != "rule-shadow" {
+		t.Fatalf("shadow calls %d, events %v", p.b.count(), ev)
+	}
+}
+
+func TestFallthroughUsesTheFallthroughSlot(t *testing.T) {
+	value := served(map[string]any{"r1": []any{entry("rule-shadow")}, "fallthrough": []any{entry("ft-shadow")}})
+	f := install(t, value, ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	ev := f.events(true)
+	if p.b.count() != 1 || ev[0].data["shadowRequestId"] != "ft-shadow" {
+		t.Fatalf("shadow calls %d, events %v", p.b.count(), ev)
+	}
+}
+
+func TestOtherReasonsRunNothing(t *testing.T) {
+	value := served(map[string]any{"r1": []any{entry("a")}, "fallthrough": []any{entry("b")}})
+	for name, reason := range map[string]ldreason.EvaluationReason{
+		"target":       ldreason.NewEvalReasonTargetMatch(),
+		"off":          ldreason.NewEvalReasonOff(),
+		"prerequisite": ldreason.NewEvalReasonPrerequisiteFailed("p"),
+		"error":        ldreason.NewEvalReasonError(ldreason.EvalErrorException),
+		"none":         {},
+		"rule no id":   ldreason.NewEvalReasonRuleMatch(0, ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			install(t, value, reason)
+			p := newPair()
+			invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+			if p.b.count() != 0 {
+				t.Fatal("a shadow ran")
+			}
+		})
+	}
+}
+
+func TestEntryPastItsEndIsSkipped(t *testing.T) {
+	past := entry("past")
+	past["endsAt"] = float64(time.Now().Add(-time.Minute).UnixMilli())
+	f := install(t, served(map[string]any{"fallthrough": []any{past, entry("live")}}), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	if p.b.count() != 1 || f.events(true)[0].data["shadowRequestId"] != "live" {
+		t.Fatalf("shadow calls %d", p.b.count())
+	}
+}
+
+func TestMissingOrDisabledVariationIsSkipped(t *testing.T) {
+	missing := entry("missing")
+	missing["variationKey"] = "nope"
+	disabled := fallthroughPayload()
+	disabled["shadowConfiguration"].(map[string]any)["variations"].(map[string]any)["claude-candidate"].(map[string]any)["_ldMeta"].(map[string]any)["enabled"] = false
+	for name, value := range map[string]any{
+		"missing":  served(map[string]any{"fallthrough": []any{missing}}),
+		"disabled": disabled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			install(t, value, ldreason.NewEvalReasonFallthrough())
+			p := newPair()
+			invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+			if p.b.count() != 0 {
+				t.Fatal("a shadow ran")
+			}
+		})
+	}
+}
+
+func TestNoMatchingHandlerIsSkippedAndLogged(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	var logs bytes.Buffer
+	aiserver.SetLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { aiserver.SetLogger(nil) })
+	p := newPair()
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: []*aiserver.ProviderHandler{p.a.handler("OpenAI")}}))
+	if resp.Response != "served" || !strings.Contains(logs.String(), "no handler") {
+		t.Fatalf("response %v, logs %q", resp.Response, logs.String())
+	}
+}
+
+func TestStreamRunsTheShadowAsAPlainInvokeAfterDone(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	var types []aiserver.EventType
+	for ev, err := range aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Stream(context.Background(), "hello", shadowUser) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		types = append(types, ev.Type)
+	}
+	bridge.WaitShadows()
+	if !slices.Equal(types, []aiserver.EventType{aiserver.EventChunk, aiserver.EventDone}) {
+		t.Fatalf("events %v", types)
+	}
+	if p.a.streams != 1 || p.b.count() != 1 || p.b.streams != 0 {
+		t.Fatalf("served streams %d, shadow invokes %d, shadow streams %d", p.a.streams, p.b.count(), p.b.streams)
+	}
+	if served := f.events(false); served[0].data["runId"] != f.events(true)[0].data["runId"] {
+		t.Fatal("the shadow must carry the served run id")
+	}
+}
+
+func TestShadowGetsTheSameInputOnTheStrippedConfig(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	history := []aiserver.Message{{Role: "user", Text: "earlier"}, {Role: "assistant", Text: "reply"}}
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}),
+		aiserver.WithVariables(map[string]any{"topic": "flags"}), aiserver.WithHistory(history))
+	a, b := p.a.last(), p.b.last()
+	if b.UserInput != "hello" || !reflect.DeepEqual(b.History, history) || b.Variables["topic"] != "flags" {
+		t.Fatalf("shadow request %+v", b)
+	}
+	if b.Config.Model.Name != "claude" || len(b.Config.Tools) != 0 || b.Config.JudgeConfiguration == nil || len(b.ToolHandlers) != 0 {
+		t.Fatalf("shadow config %+v, tools %v", b.Config, b.ToolHandlers)
+	}
+	if _, ok := b.Config.Raw["judgeConfiguration"]; !ok {
+		t.Error("judgeConfiguration did not reach the shadow, as A's reaches A")
+	}
+	for _, k := range []string{"tools", "shadowConfiguration"} {
+		if _, ok := b.Config.Raw[k]; ok {
+			t.Errorf("%s reached the shadow", k)
+		}
+	}
+	if len(history) != 2 || a.UserInput != "hello" {
+		t.Fatal("the shadow changed the caller's history")
+	}
+}
+
+func TestBackgroundShadowDoesNotDelayTheCaller(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	p.b.delay = 300 * time.Millisecond
+	start := time.Now()
+	resp, err := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", shadowUser)
+	if err != nil || resp.Response != "served" {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("the caller waited %v", elapsed)
+	}
+}
+
+func TestFailingOrTimedOutShadowNeverReachesTheCaller(t *testing.T) {
+	for name, b := range map[string]*stub{
+		"error":   {err: errors.New("shadow failed")},
+		"panic":   {panics: true},
+		"timeout": {delay: time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+			p := pair{&stub{out: "served"}, b}
+			resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers(), ShadowTimeout: 50 * time.Millisecond}))
+			if resp.Response != "served" || len(f.events(false)) != 5 {
+				t.Fatalf("response %v, served events %v", resp.Response, f.events(false))
+			}
+			if errs := eventsNamed(f.events(true), "$ld:ai-shadow:generation:error"); len(errs) != 1 {
+				t.Fatalf("shadow error events %d", len(errs))
+			}
+		})
+	}
+}
+
+func eventsNamed(events []trackedEvent, name string) []trackedEvent {
+	var out []trackedEvent
+	for _, e := range events {
+		if e.event == name {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestDefaultTimeoutIsThirtySeconds(t *testing.T) {
+	_, task := deferredTask(t, newPair(), 0)
+	if task.Timeout != 30*time.Second {
+		t.Fatalf("default timeout %v", task.Timeout)
+	}
+}
+
+func deferredTask(t *testing.T, p pair, shadowTimeout time.Duration) (*shadowLD, aiserver.ShadowTask) {
+	t.Helper()
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	tasks := invokeAndWait(t, deferredConfig(p.handlers(), shadowTimeout)).ShadowTasks
+	if len(tasks) != 1 {
+		t.Fatalf("tasks %d", len(tasks))
+	}
+	return f, tasks[0]
+}
+
+func TestTimeoutIsTrackedOnce(t *testing.T) {
+	p := newPair()
+	p.b.delay = time.Second
+	f, task := deferredTask(t, p, 30*time.Millisecond)
+	res := runShadow(t, context.Background(), task, p.handlers())
+	time.Sleep(50 * time.Millisecond)
+	ev := f.events(true)
+	if res.Error != "timeout" || len(eventsNamed(ev, "$ld:ai-shadow:duration:total")) != 1 ||
+		len(eventsNamed(ev, "$ld:ai-shadow:generation:error")) != 1 || len(ev) != 2 {
+		t.Fatalf("result %+v, events %v", res, ev)
+	}
+}
+
+func TestHandlerTimeoutErrorIsAnOrdinaryFailure(t *testing.T) {
+	p := newPair()
+	p.b.err = context.DeadlineExceeded
+	f, task := deferredTask(t, p, 0)
+	res := runShadow(t, context.Background(), task, p.handlers())
+	if res.Error != context.DeadlineExceeded.Error() || len(eventsNamed(f.events(true), "$ld:ai-shadow:generation:error")) != 1 {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+func TestReportsOnlyTheCoreUsage(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: newPair().handlers()}))
+	if got := f.usage(); !slices.Equal(got, []string{"client.config.invoke"}) {
+		t.Fatalf("usage %v", got)
+	}
+}
+
+func TestRunShadowReportsUsage(t *testing.T) {
+	p := newPair()
+	f, task := deferredTask(t, p, 0)
+	runShadow(t, context.Background(), task, p.handlers())
+	if got := f.usage(); !slices.Equal(got, []string{"client.config.invoke", "client.runShadow"}) {
+		t.Fatalf("usage %v", got)
+	}
+}
+
+func TestSkipShadowsReturnsEachSampledShadowAndRunsNothing(t *testing.T) {
+	value := served(map[string]any{"fallthrough": []any{entry("s-1"), entry("s-2")}})
+	f := install(t, value, ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	var ids []string
+	for _, task := range invokeAndWait(t, deferredConfig(p.handlers(), 0)).ShadowTasks {
+		ids = append(ids, task.ShadowRequestID)
+	}
+	if !slices.Equal(ids, []string{"s-1", "s-2"}) || p.b.count() != 0 || len(f.events(true)) != 0 {
+		t.Fatalf("ids %v, shadow calls %d", ids, p.b.count())
+	}
+}
+
+func TestTaskCopiesVariablesAndHistory(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	vars := map[string]any{"nested": map[string]any{"k": "v"}}
+	history := []aiserver.Message{{Role: "user", Blocks: []aiserver.ContentBlock{{Type: "text", Text: "hi"}}}}
+	task := invokeAndWait(t, deferredConfig(newPair().handlers(), 0),
+		aiserver.WithVariables(vars), aiserver.WithHistory(history)).ShadowTasks[0]
+	vars["nested"].(map[string]any)["k"] = "changed"
+	history[0].Blocks[0].Text = "changed"
+	if task.Variables["nested"].(map[string]any)["k"] != "v" || task.History[0].Blocks[0].Text != "hi" {
+		t.Fatal("the task shares the caller's variables or history")
+	}
+	if task.UserContext.Key() != shadowUser.Key() {
+		t.Fatal("the task lost the context")
+	}
+}
+
+func TestServedResponseSurvivesAFailureBuildingShadows(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	var logs bytes.Buffer
+	aiserver.SetLogger(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { aiserver.SetLogger(nil) })
+	p := newPair()
+	handlers := []*aiserver.ProviderHandler{p.a.handler("OpenAI"), nil}
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: handlers}))
+	if resp.Response != "served" || !strings.Contains(logs.String(), "could not be prepared") {
+		t.Fatalf("response %v, logs %q", resp.Response, logs.String())
+	}
+}
+
+func TestTaskSurvivesJSONAndMatchesBackgroundMode(t *testing.T) {
+	p := newPair()
+	f, task := deferredTask(t, p, 0)
+	b, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded aiserver.ShadowTask
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.ShadowRequestID != task.ShadowRequestID || decoded.UserContext.Key() != task.UserContext.Key() ||
+		decoded.Timeout != task.Timeout || !reflect.DeepEqual(decoded.TrackData, task.TrackData) {
+		t.Fatalf("decoded %+v", decoded)
+	}
+	res := runShadow(t, context.Background(), decoded, p.handlers())
+	deferred := f.events(true)
+
+	// InitWithClient keeps an installed client, so switch clients through Shutdown.
+	bridge.WaitShadows()
+	_ = aiserver.Shutdown(context.Background())
+	f2 := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	if res.Error != "" || !reflect.DeepEqual(withoutRunID(deferred), withoutRunID(f2.events(true))) {
+		t.Fatalf("result %+v\ndeferred %v\nbackground %v", res, deferred, f2.events(true))
+	}
+	if res.TrackData["variationKey"] != "claude-candidate" || res.TrackData["isShadow"] != true || res.Usage.Total != 7 {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+func TestRunShadowNeverFails(t *testing.T) {
+	p := newPair()
+	_, task := deferredTask(t, p, 0)
+	if res := runShadow(t, context.Background(), task, nil); res.Error == "" {
+		t.Fatal("no handler must be an error result")
+	}
+	p.b.panics = true
+	if res := runShadow(t, context.Background(), task, p.handlers()); res.Error == "" || res.TrackData["shadowRequestId"] != "shadow-1" {
+		t.Fatalf("panicking handler: %+v", res)
+	}
+}
+
+func TestShadowEventsDescribeTheShadowVariation(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: newPair().handlers()}))
+	ev := f.events(true)
+	if len(ev) == 0 {
+		t.Fatal("no shadow events")
+	}
+	want := map[string]any{
+		"configKey": "cfg", "variationKey": "claude-candidate", "version": 7.0, "modelName": "claude",
+		"providerName": "Anthropic", "runId": resp.TrackData.RunID, "isShadow": true,
+		"primaryVariationKey": "gpt-main", "shadowRequestId": "shadow-1", "ownerKind": "member", "ownerId": "m-1",
+	}
+	for _, e := range ev {
+		for k, v := range want {
+			if e.data[k] != v {
+				t.Errorf("%s %s = %v, want %v", e.event, k, e.data[k], v)
+			}
+		}
+	}
+}
+
+func TestNothingIsAddedToServedEvents(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: newPair().handlers()}))
+	b, _ := json.Marshal(resp.TrackData)
+	for _, e := range f.events(false) {
+		for _, k := range []string{"isShadow", "primaryVariationKey", "shadowRequestId", "ownerKind", "ownerId"} {
+			if _, ok := e.data[k]; ok || strings.Contains(string(b), k) {
+				t.Errorf("%s carries %s", e.event, k)
+			}
+		}
+	}
+}
+
+func recordSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	rec := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	return rec
+}
+
+func rootAttrs(rec *tracetest.SpanRecorder) []map[attribute.Key]attribute.Value {
+	var out []map[attribute.Key]attribute.Value
+	for _, s := range rec.Ended() {
+		m := map[attribute.Key]attribute.Value{}
+		for _, a := range s.Attributes() {
+			m[a.Key] = a.Value
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func TestShadowSpanAttributesReachTheRootSpan(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	spans := rootAttrs(rec)
+	if len(spans) != 2 {
+		t.Fatalf("spans %d", len(spans))
+	}
+	servedSpan, shadowSpan := spans[0], spans[1]
+	if _, ok := servedSpan["launchdarkly.is_shadow"]; ok {
+		t.Fatal("the served span is marked as a shadow")
+	}
+	if !shadowSpan["launchdarkly.is_shadow"].AsBool() ||
+		shadowSpan["launchdarkly.shadow.request.id"].AsString() != "shadow-1" ||
+		shadowSpan["launchdarkly.shadow.primary.variation.key"].AsString() != "gpt-main" ||
+		shadowSpan["launchdarkly.variation.key"].AsString() != "claude-candidate" {
+		t.Fatalf("shadow span %v", shadowSpan)
+	}
+}
+
+func TestTemplateVariablesCannotSetSpanAttributes(t *testing.T) {
+	install(t, served(map[string]any{}), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span = true
+	forged := map[string]any{
+		"__ldSpanAttributes": []attribute.KeyValue{attribute.Bool("launchdarkly.is_shadow", true)},
+	}
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}), aiserver.WithVariables(forged))
+	if _, ok := rootAttrs(rec)[0]["launchdarkly.is_shadow"]; ok {
+		t.Fatal("a template variable set a span attribute")
+	}
+}
+
+func TestShutdownCancelsRunningShadows(t *testing.T) {
+	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	blocking := &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: "Anthropic", Mode: aiserver.ModeMessages},
+		Invoke: func(ctx context.Context, _ aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return aiserver.HandlerResult{}, ctx.Err()
+		},
+	}
+	p := newPair()
+	s := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: []*aiserver.ProviderHandler{p.a.handler("OpenAI"), blocking}, ShadowTimeout: time.Minute})
+	if _, err := s.Invoke(context.Background(), "hello", shadowUser); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := aiserver.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not cancel the running shadow")
+	}
+	bridge.WaitShadows()
+	if ev := f.events(true); len(ev) != 0 {
+		t.Fatalf("a cancelled shadow recorded %v", ev)
+	}
+}
+
+func TestShadowAfterShutdownCreatesNoClient(t *testing.T) {
+	t.Setenv("LD_SDK_KEY", "sdk-not-a-real-key")
+	p := newPair()
+	f, task := deferredTask(t, p, 0)
+	if err := aiserver.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res := runShadow(t, context.Background(), task, p.handlers())
+	if res.Error == "" || time.Since(start) > time.Second {
+		t.Fatalf("result %+v after %v", res, time.Since(start))
+	}
+	if _, err := aiserver.GetClient(); err == nil {
+		t.Fatal("a shadow after Shutdown created a client")
+	}
+	if p.b.count() != 0 || len(f.events(true)) != 0 {
+		t.Fatalf("shadow calls %d, events %v", p.b.count(), f.events(true))
+	}
+}
+
+func TestClientWithoutDetailStillStripsShadowConfiguration(t *testing.T) {
+	f := &shadowLD{value: fallthroughPayload(), reason: ldreason.NewEvalReasonFallthrough()}
+	installClient(t, plainLD{f})
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	if _, ok := p.a.last().Config.Raw["shadowConfiguration"]; ok {
+		t.Fatal("the served config kept shadowConfiguration")
+	}
+}
+
+func TestFailedShadowReturnsTheFullTrackData(t *testing.T) {
+	p := newPair()
+	p.b.delay = time.Second
+	_, task := deferredTask(t, p, 20*time.Millisecond)
+	p.b.err = errors.New("boom")
+	unrouted := runShadow(t, context.Background(), task, nil)
+	timedOut := runShadow(t, context.Background(), task, p.handlers())
+	for _, res := range []aiserver.ShadowResult{unrouted, timedOut} {
+		want := map[string]any{
+			"configKey": "cfg", "variationKey": "claude-candidate", "providerName": "Anthropic",
+			"runId": task.TrackData["runId"], "isShadow": true, "shadowRequestId": "shadow-1",
+		}
+		for k, v := range want {
+			if res.TrackData[k] != v {
+				t.Errorf("%q: %s = %v, want %v", res.Error, k, res.TrackData[k], v)
+			}
+		}
+	}
+}
+
+func conversationSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	rec := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(aiserver.ConversationIDSpanProcessor{}),
+		sdktrace.WithSpanProcessor(rec),
+	))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	return rec
+}
+
+func spanConversations(rec *tracetest.SpanRecorder) []string {
+	var out []string
+	for _, attrs := range rootAttrs(rec) {
+		out = append(out, attrs["gen_ai.conversation.id"].AsString())
+	}
+	return out
+}
+
+func TestStreamShadowKeepsTheConversationID(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := conversationSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	ctx := aiserver.WithConversationID(context.Background(), "conv-1")
+	for _, err := range aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Stream(ctx, "hello", shadowUser) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bridge.WaitShadows()
+	if got := spanConversations(rec); !slices.Equal(got, []string{"conv-1"}) {
+		t.Fatalf("conversation ids %v", got)
+	}
+}
+
+func TestTaskCarriesTheConversationID(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	var tasks []aiserver.ShadowTask
+	s := deferredConfig(p.handlers(), 0)
+	for _, ctx := range []context.Context{aiserver.WithConversationID(context.Background(), "conv-1"), context.Background()} {
+		resp, err := s.Invoke(ctx, "hello", shadowUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks = append(tasks, resp.ShadowTasks...)
+	}
+	b, _ := json.Marshal(tasks[0])
+	var decoded aiserver.ShadowTask
+	_ = json.Unmarshal(b, &decoded)
+	if tasks[0].ConversationID != "conv-1" || decoded.ConversationID != "conv-1" || tasks[1].ConversationID != "" {
+		t.Fatalf("conversation ids %q %q %q", tasks[0].ConversationID, decoded.ConversationID, tasks[1].ConversationID)
+	}
+
+	rec := conversationSpans(t)
+	p.b.span = true
+	worker := aiserver.WithConversationID(context.Background(), "worker-conversation")
+	runShadow(t, worker, tasks[0], p.handlers())
+	runShadow(t, worker, tasks[1], p.handlers())
+	if got := spanConversations(rec); !slices.Equal(got, []string{"conv-1", ""}) {
+		t.Fatalf("conversation ids %v", got)
+	}
+}
+
+func TestShadowRootSpanHasNoFeatureFlagEvent(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	var events [][]string
+	for _, s := range rec.Ended() {
+		var names []string
+		for _, e := range s.Events() {
+			names = append(names, e.Name)
+		}
+		events = append(events, names)
+	}
+	if len(events) != 2 || !slices.Contains(events[0], "feature_flag") || slices.Contains(events[1], "feature_flag") {
+		t.Fatalf("span events %v", events)
+	}
+}
+
+func TestShadowRootSpanKeepsTheEnvironmentID(t *testing.T) {
+	t.Setenv("LD_ENVIRONMENT_ID", "env-123")
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	spans := rec.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("spans %d", len(spans))
+	}
+	attrs := rootAttrs(rec)
+	for i, name := range []string{"served", "shadow"} {
+		if got := attrs[i]["launchdarkly.environment.id"].AsString(); got != "env-123" {
+			t.Errorf("%s root launchdarkly.environment.id = %q", name, got)
+		}
+	}
+	var setID string
+	for _, e := range spans[0].Events() {
+		if e.Name == "feature_flag" {
+			for _, a := range e.Attributes {
+				if a.Key == "feature_flag.set.id" {
+					setID = a.Value.AsString()
+				}
+			}
+		}
+	}
+	if setID != "env-123" {
+		t.Errorf("served feature_flag.set.id = %q, want the span attribute's value", setID)
+	}
+	for _, e := range spans[1].Events() {
+		if e.Name == "feature_flag" {
+			t.Errorf("shadow root has a feature_flag event %v", e)
+		}
+	}
+}
+
+func TestUnknownEnvironmentIDIsOmittedOnBothRoots(t *testing.T) {
+	t.Setenv("LD_ENVIRONMENT_ID", "")
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	rec := recordSpans(t)
+	p := newPair()
+	p.a.span, p.b.span = true, true
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	for i, s := range rec.Ended() {
+		if _, ok := rootAttrs(rec)[i]["launchdarkly.environment.id"]; ok {
+			t.Errorf("root %d has launchdarkly.environment.id", i)
+		}
+		for _, e := range s.Events() {
+			for _, a := range e.Attributes {
+				if a.Key == "feature_flag.set.id" {
+					t.Errorf("root %d event %s has feature_flag.set.id", i, e.Name)
+				}
+			}
+		}
+	}
+}
+
+func TestShadowVariablesAreDetachedFromTheCaller(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	p.b.delay = 20 * time.Millisecond
+	profile := map[string]string{"name": "a"}
+	vars := aiserver.WithVariables(map[string]any{"profile": profile})
+	resp, err := deferredConfig(p.handlers(), 0).Invoke(context.Background(), "hello", shadowUser, vars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := resp.ShadowTasks
+	if _, err := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", shadowUser, vars); err != nil {
+		t.Fatal(err)
+	}
+	profile["name"] = "b"
+	bridge.WaitShadows()
+	for _, got := range []any{tasks[0].Variables["profile"], p.b.last().Variables["profile"]} {
+		m, ok := got.(map[string]any)
+		if !ok || m["name"] != "a" {
+			t.Fatalf("shadow variables %#v follow the caller's map", got)
+		}
+	}
+}
+
+func TestShadowVariablesKeepLargeIntegersExact(t *testing.T) {
+	const id = int64(1<<53 + 1) // 9007199254740993: the nearest float64 is 9007199254740992
+	const prompt = "{{id}} {{big}} {{limit}} {{ratio}} {{huge}} {{negZero}} {{list}}"
+	served := map[string]any{"id": id, "big": uint64(1<<64 - 1), "limit": 3, "ratio": 0.5, "huge": 1e21,
+		"negZero": math.Copysign(0, -1), "list": []any{id}}
+	want := aiserver.ParseTemplate(prompt, served)
+	if want != "9007199254740993 18446744073709551615 3 0.5 1000000000000000000000 -0 [9007199254740993]" {
+		t.Fatalf("served call renders %q", want)
+	}
+	check := func(name string, vars map[string]any) {
+		t.Helper()
+		if vars["id"] != id || vars["limit"] != float64(3) {
+			t.Fatalf("%s: id %#v, limit %#v", name, vars["id"], vars["limit"])
+		}
+		if got := aiserver.ParseTemplate(prompt, vars); got != want {
+			t.Fatalf("%s renders %q, the served call %q", name, got, want)
+		}
+	}
+
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}), aiserver.WithVariables(served))
+	check("background shadow", p.b.last().Variables)
+
+	tasks := invokeAndWait(t, deferredConfig(p.handlers(), 0), aiserver.WithVariables(served)).ShadowTasks
+	check("task", tasks[0].Variables)
+	b, err := json.Marshal(tasks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded aiserver.ShadowTask
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	check("task after a JSON round trip", decoded.Variables)
+	if decoded.ShadowRequestID != tasks[0].ShadowRequestID || decoded.ConfigRaw == nil {
+		t.Fatalf("decoded %+v", decoded)
+	}
+	if res := runShadow(t, context.Background(), decoded, p.handlers()); res.Error != "" {
+		t.Fatal(res.Error)
+	}
+	check("deferred shadow", p.b.last().Variables)
+}
+
+func TestTaskEmbeddedInAQueueEnvelopeSurvivesJSON(t *testing.T) {
+	type job struct {
+		aiserver.ShadowTask
+		Attempts int `json:"attempts"`
+	}
+	const id = int64(1<<53 + 1)
+	b, err := json.Marshal(job{ShadowTask: aiserver.ShadowTask{ConfigKey: "cfg", UserContext: shadowUser, Variables: map[string]any{"id": id}}, Attempts: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded job
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Attempts != 3 || decoded.ConfigKey != "cfg" || decoded.Variables["id"] != id {
+		t.Fatalf("decoded %+v", decoded)
+	}
+}
+
+func TestDeferredTaskKeepsUnmodeledVariationFields(t *testing.T) {
+	payload := fallthroughPayload()
+	variation := payload["shadowConfiguration"].(map[string]any)["variations"].(map[string]any)["claude-candidate"].(map[string]any)
+	variation["customField"] = "kept"
+	install(t, payload, ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	tasks := invokeAndWait(t, deferredConfig(p.handlers(), 0)).ShadowTasks
+	b, _ := json.Marshal(tasks[0])
+	var decoded aiserver.ShadowTask
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if res := runShadow(t, context.Background(), decoded, p.handlers()); res.Error != "" {
+		t.Fatal(res.Error)
+	}
+	raw := p.b.last().Config.Raw
+	if raw["customField"] != "kept" {
+		t.Fatalf("raw after a JSON round trip %v", raw)
+	}
+	for _, k := range []string{"tools", "shadowConfiguration"} {
+		if _, ok := raw[k]; ok {
+			t.Fatalf("raw kept %s", k)
+		}
+	}
+	if _, ok := raw["judgeConfiguration"]; !ok {
+		t.Fatal("raw lost judgeConfiguration in a JSON round trip")
+	}
+}
+
+func TestErrorWithoutAMessageIsNeverEmpty(t *testing.T) {
+	p := newPair()
+	_, task := deferredTask(t, p, 0)
+	p.b.err = errors.New("")
+	if res := runShadow(t, context.Background(), task, p.handlers()); res.Error != "error" {
+		t.Fatalf("error %q, want %q", res.Error, "error")
+	}
+}
+
+func TestAbandonedOrFailedServedCallRunsAndReturnsNoShadow(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	for _, s := range []*aiserver.AIConfig{config(p.handlers(), 0), deferredConfig(p.handlers(), 0)} {
+		for ev := range s.Stream(context.Background(), "hello", shadowUser) {
+			if ev.ShadowTasks != nil {
+				t.Fatal("a chunk carries shadow tasks")
+			}
+			break
+		}
+	}
+	p.a.err = errors.New("served failed")
+	for _, s := range []*aiserver.AIConfig{config(p.handlers(), 0), deferredConfig(p.handlers(), 0)} {
+		resp, err := s.Invoke(context.Background(), "hello", shadowUser)
+		if err == nil || resp.ShadowTasks != nil {
+			t.Fatalf("err %v, tasks %v", err, resp.ShadowTasks)
+		}
+	}
+	bridge.WaitShadows()
+	if p.b.count() != 0 {
+		t.Fatalf("shadow calls %d", p.b.count())
+	}
+}
+
+func TestShadowWithMalformedToolsStillRuns(t *testing.T) {
+	payload := fallthroughPayload()
+	variation := payload["shadowConfiguration"].(map[string]any)["variations"].(map[string]any)["claude-candidate"].(map[string]any)
+	variation["tools"] = "not-a-tools-map"
+	install(t, payload, ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: p.handlers()}))
+	if p.b.count() != 1 {
+		t.Fatalf("shadow calls %d", p.b.count())
+	}
+	if _, ok := p.b.last().Config.Raw["tools"]; ok {
+		t.Fatal("the shadow kept tools")
+	}
+}

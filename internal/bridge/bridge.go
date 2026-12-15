@@ -54,6 +54,10 @@ type RunOptions struct {
 	ShadowEvents bool
 }
 
+// WaitShadows blocks until every background shadow request has finished.
+// Set by the core package at init; tests use it.
+var WaitShadows func()
+
 // ShadowEventPrefix is the namespace of every event a shadow run sends. It
 // is outside $ld:ai: so that nothing matching on $ld:ai: counts shadow
 // traffic.

@@ -1,4 +1,4 @@
-package shadowrequests
+package aiserver_test
 
 import (
 	"context"
@@ -34,7 +34,7 @@ func TestShadowTimeoutSendsSpentTokens(t *testing.T) {
 		},
 	}
 	handlers := []*aiserver.ProviderHandler{j.a.handler("OpenAI"), spent, j.judge.handler("JudgeCo")}
-	invokeAndWait(t, mustShadow(t, handlers, ShadowOptions{Timeout: 30 * time.Millisecond}))
+	invokeAndWait(t, config(handlers, 30*time.Millisecond))
 	time.Sleep(20 * time.Millisecond) // the handler ends its spans after the deadline returns
 
 	for ev, want := range map[string]float64{
