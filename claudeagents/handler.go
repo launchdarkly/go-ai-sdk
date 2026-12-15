@@ -299,6 +299,7 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 		Tracer: PackageName, Name: SpanName, System: "anthropic", Operation: "invoke_agent", RequestModel: model, NoRoot: graphNode,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	ts, err := buildTools(req.Config, req.ToolHandlers, extra, a.workDir)
 	if err != nil {

@@ -536,3 +536,43 @@ func TestHandlerRunNoRoot(t *testing.T) {
 		}
 	}
 }
+
+// Consumer marks a panic raised by the stream consumer's callback, so
+// EndOnPanic ends the spans as Abandon does, on a run with no call scope;
+// a panic raised elsewhere in the handler is still a handler failure.
+func TestHandlerRunConsumerPanicIsAbandonment(t *testing.T) {
+	exp := withSpans(t)
+	opts := kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/t", Name: "root", System: "s", RequestModel: "m"}
+	run := func(consumer bool) {
+		defer func() { _ = recover() }()
+		r := kitStartHandlerRun(bg, opts, HandlerRequest{}, prompt{})
+		defer r.EndOnPanic()
+		onText := r.Consumer(func(string) bool { panic("consumer bug") })
+		r.StartChat("m")
+		if consumer {
+			onText("a")
+		}
+		panic("handler bug")
+	}
+	for _, tc := range []struct {
+		consumer  bool
+		errorType string
+		abandoned bool
+	}{{true, "cancelled", true}, {false, "errorString", false}} {
+		exp.Reset()
+		run(tc.consumer)
+		if len(exp.GetSpans()) != 2 {
+			t.Fatalf("spans = %d", len(exp.GetSpans()))
+		}
+		for _, s := range exp.GetSpans() {
+			a := attrs(s)
+			if s.Status.Code != codes.Error || a["error.type"].AsString() != tc.errorType || a["launchdarkly.stream.abandoned"].AsBool() != tc.abandoned {
+				t.Errorf("consumer=%v %s = %v %q abandoned=%v, want ERROR %q abandoned=%v", tc.consumer, s.Name, s.Status.Code,
+					a["error.type"].AsString(), a["launchdarkly.stream.abandoned"].AsBool(), tc.errorType, tc.abandoned)
+			}
+		}
+	}
+	if r := (&kitHandlerRun{}).Consumer(nil); r != nil {
+		t.Error("Consumer(nil) must stay nil, so a blocking run stays blocking")
+	}
+}

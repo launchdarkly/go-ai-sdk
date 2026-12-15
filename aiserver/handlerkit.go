@@ -118,6 +118,9 @@ type kitHandlerRun struct {
 	usageOK bool
 	model   string      // last response model a chat turn reported
 	judge   *judgeScope // non-nil when this run is a judge call
+	// consumerPanicked is set while a panic from the stream consumer's loop
+	// body unwinds through a Consumer callback.
+	consumerPanicked bool
 	// call is non-nil when this run is the handler of a Config Invoke or
 	// Stream: its usage reaches the call's tracking even when the run
 	// fails.
@@ -340,12 +343,32 @@ func (r *kitHandlerRun) Fail(err error) {
 // Spans already ended are untouched.
 func (r *kitHandlerRun) EndOnPanic() {
 	if p := recover(); p != nil {
-		if r.call.consumerPanic() {
+		if r.consumerPanicked || r.call.consumerPanic() {
 			r.Abandon() // the stream consumer panicked: it stopped reading
 		} else {
 			r.Fail(fmt.Errorf("panic: %v", p))
 		}
 		panic(p)
+	}
+}
+
+// Consumer wraps onText so a panic raised by the consumer's loop body, as it
+// unwinds through the callback, marks the run: EndOnPanic then ends its
+// spans as Abandon does, whether or not a Config call scope saw the panic.
+func (r *kitHandlerRun) Consumer(onText func(string) bool) func(string) bool {
+	if onText == nil {
+		return nil
+	}
+	return func(text string) bool {
+		inYield := true
+		defer func() {
+			if inYield {
+				r.consumerPanicked = true
+			}
+		}()
+		ok := onText(text)
+		inYield = false
+		return ok
 	}
 }
 

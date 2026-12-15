@@ -120,7 +120,8 @@ func TestConfigStreamConsumerStopSendsSpentTokens(t *testing.T) {
 }
 
 // A handler called directly, outside Config, that is cancelled in Invoke or
-// whose stream the caller stops reading ends every span ERROR cancelled,
+// whose stream the caller stops reading, by breaking out or by panicking in
+// the loop body, ends every span ERROR cancelled,
 // with launchdarkly.stream.abandoned on the stream, and tracks nothing.
 func TestDirectCallCancelLabelsSpansAndTracksNothing(t *testing.T) {
 	for _, tc := range []struct {
@@ -138,6 +139,16 @@ func TestDirectCallCancelLabelsSpansAndTracksNothing(t *testing.T) {
 		{"abandoned stream", true, func(h *aiserver.ProviderHandler) {
 			for range h.Stream(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"}) {
 				break
+			}
+		}},
+		{"consumer panics", true, func(h *aiserver.ProviderHandler) {
+			defer func() {
+				if recover() == nil {
+					t.Error("the consumer's panic was swallowed")
+				}
+			}()
+			for range h.Stream(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"}) {
+				panic("consumer bug")
 			}
 		}},
 	} {
