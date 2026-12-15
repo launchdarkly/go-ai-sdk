@@ -85,9 +85,11 @@ func kitTestHandler(mode Mode, steps ...kitStep) *ProviderHandler {
 var firstTurn = kitStep{usage: kitbase.SpanUsage{Input: 3, Output: 2}, text: "a"}
 
 // wantFailure asserts a failed call's events: duration and generation:error
-// once each, no success, and the spent tokens (none when total is 0).
+// once each, no success, and the spent tokens (none when total is 0), sent
+// in that order.
 func wantFailure(t *testing.T, f *fakeLD, total, input, output float64) {
 	t.Helper()
+	wantFailureOrder(t, f)
 	for _, ev := range []string{"$ld:ai:generation:error", "$ld:ai:duration:total"} {
 		if n := len(f.events(ev)); n != 1 {
 			t.Errorf("%s tracked %d times, want 1", ev, n)
@@ -104,6 +106,27 @@ func wantFailure(t *testing.T, f *fakeLD, total, input, output float64) {
 		case want != 0 && (len(got) != 1 || got[0].Metric != want):
 			t.Errorf("%s = %v, want one event of %v", ev, got, want)
 		}
+	}
+}
+
+// wantFailureOrder asserts a failure's events arrive as trackFailure sends
+// them: duration, then generation:error, then any tokens.
+func wantFailureOrder(t *testing.T, f *fakeLD) {
+	t.Helper()
+	rank := map[string]int{"$ld:ai:duration:total": 0, "$ld:ai:generation:error": 1,
+		"$ld:ai:tokens:total": 2, "$ld:ai:tokens:input": 2, "$ld:ai:tokens:output": 2}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last := -1
+	for _, c := range f.tracks {
+		r, ok := rank[c.Event]
+		if !ok {
+			continue
+		}
+		if r < last {
+			t.Errorf("%s sent after a later failure event", c.Event)
+		}
+		last = r
 	}
 }
 
@@ -259,6 +282,28 @@ func TestConfigStreamConsumerStopIsAFailure(t *testing.T) {
 			break
 		}
 		wantFailure(t, f, 10, 4, 6)
+	})
+	t.Run("invoke fallback keeps the handler's spans OK", func(t *testing.T) {
+		// A handler with no Stream finished its provider call before the
+		// consumer stopped, so its spans end OK; only the events record the
+		// cancellation.
+		exp := withSpans(t)
+		f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
+		h := kitTestHandler(ModeMessages, firstTurn)
+		h.Stream = nil
+		for range Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{h}}).Stream(bg, "q", userCtx) {
+			break
+		}
+		wantFailure(t, f, 5, 3, 2)
+		spans := exp.GetSpans()
+		if len(spans) == 0 {
+			t.Fatal("no spans")
+		}
+		for _, s := range spans {
+			if s.Status.Code != codes.Ok || attrs(s)["error.type"].AsString() != "" || attrs(s)["launchdarkly.stream.abandoned"].AsBool() {
+				t.Errorf("%s = %v %v, want OK and unlabelled", s.Name, s.Status.Code, attrs(s))
+			}
+		}
 	})
 	t.Run("drained stream succeeds", func(t *testing.T) {
 		f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
@@ -447,3 +492,43 @@ type codedError struct{}
 func (codedError) Error() string        { return "throttled" }
 func (codedError) ErrorCode() string    { return "ThrottlingException" }
 func (codedError) ErrorMessage() string { return "throttled" }
+
+// A stream whose served call finished, cancelled while its judges still run,
+// keeps its one generation:success and sends no generation:error for the
+// served config: the cancel reaches only the judge.
+func TestConfigStreamCancelledDuringJudgesKeepsSuccess(t *testing.T) {
+	f := withFake(t, map[string]any{
+		"cfg":   enabledConfig("P", "", judgedConfig(nil)),
+		"judge": enabledConfig("J", "judge", nil),
+	})
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	main := kitTestHandler(ModeMessages, firstTurn)
+	judged := false
+	judge := createHandler(ProvidesFor{"J", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		judged = true
+		cancel() // the application cancels while the judge runs
+		<-ctx.Done()
+		return HandlerResult{}, ctx.Err()
+	}, nil, CaptureDefault)
+	for range Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{main, judge}}).Stream(ctx, "q", userCtx) {
+	}
+	if !judged {
+		t.Fatal("the judge never ran")
+	}
+	served := func(ev string) int {
+		n := 0
+		for _, e := range f.events(ev) {
+			if e.Data["configKey"] == "cfg" {
+				n++
+			}
+		}
+		return n
+	}
+	if n := served("$ld:ai:generation:success"); n != 1 {
+		t.Errorf("served generation:success tracked %d times, want 1", n)
+	}
+	if n := served("$ld:ai:generation:error"); n != 0 {
+		t.Errorf("served generation:error tracked %d times, want 0", n)
+	}
+}

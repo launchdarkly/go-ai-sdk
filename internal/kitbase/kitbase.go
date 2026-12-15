@@ -159,7 +159,7 @@ type Run interface {
 	// Finish ends the root on success.
 	Finish(responseModel, output string)
 	// Fail records err on every open span and the root, with the usage
-	// reported so far. On a Config call each span also gets error.type: the
+	// reported so far. Outside a judge each span also gets error.type: the
 	// error's type (and http.response.status_code), or cancelled with
 	// launchdarkly.run.cancelled when the application cancelled the call.
 	Fail(err error)
@@ -167,8 +167,9 @@ type Run interface {
 	// ERROR on a panic, then re-panics.
 	EndOnPanic()
 	// Abandon ends every open span as abandoned when the stream consumer
-	// stops reading. On a Config call that is a cancellation: ERROR with
-	// error.type cancelled and launchdarkly.run.cancelled. Elsewhere UNSET.
+	// stops reading. That is a cancellation, on a Config call or a handler
+	// called directly: ERROR with error.type cancelled and
+	// launchdarkly.run.cancelled. In a judge the status stays UNSET.
 	Abandon()
 }
 

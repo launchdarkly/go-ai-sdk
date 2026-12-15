@@ -131,12 +131,16 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    runners). An abandoned `Graph(...).Stream` fails with
    `errStreamAbandoned`, which `isCancelled` counts as a cancellation, and
    keeps `launchdarkly.stream.abandoned`.
-   On a run that holds a scope the kit labels every span it ends with an
-   error: `error.type` `cancelled` and `launchdarkly.run.cancelled=true`
+   On every run but a judge's (`kitHandlerRun.labelled`: one that holds a
+   scope, or a handler called directly) the kit labels every span it ends
+   with an error: `error.type` `cancelled` and `launchdarkly.run.cancelled=true`
    when `isCancelled` (the error wraps `context.Canceled` or
    `context.DeadlineExceeded`, or the run's `ctx` is done), else `tool_error`
    on a tool span and `errorType(err)` with `http.response.status_code`
    (`errorStatusCode`) on the others; `Abandon` ends spans ERROR cancelled.
+   A direct call sends no events, since nothing tracks it. A judge's run
+   keeps the old rules: no `error.type` beyond `tool_error`, and `Abandon`
+   leaves the status UNSET.
    `errtype.go` holds the naming: registered provider classifiers first,
    then the Anthropic, OpenAI and Gemini SDK error types recognized by
    package path through reflection (`providerErrors`, for calls an

@@ -2,6 +2,7 @@ package claudemessages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -115,5 +116,58 @@ func TestConfigStreamConsumerStopSendsSpentTokens(t *testing.T) {
 		if s.Status().Code != codes.Error || attrs["error.type"] != "cancelled" || attrs["launchdarkly.run.cancelled"] != true {
 			t.Errorf("%s = %v %v, want ERROR cancelled", s.Name(), s.Status().Code, fmt.Sprint(attrs["error.type"]))
 		}
+	}
+}
+
+// A handler called directly, outside Config, that is cancelled in Invoke or
+// whose stream the caller stops reading ends every span ERROR cancelled,
+// with launchdarkly.stream.abandoned on the stream, and tracks nothing.
+func TestDirectCallCancelLabelsSpansAndTracksNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		abandoned bool
+		run       func(*aiserver.ProviderHandler)
+	}{
+		{"cancelled invoke", false, func(h *aiserver.ProviderHandler) {
+			ctx, cancel := context.WithCancel(bg)
+			cancel()
+			if _, err := h.Invoke(ctx, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"}); !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v, want context.Canceled", err)
+			}
+		}},
+		{"abandoned stream", true, func(h *aiserver.ProviderHandler) {
+			for range h.Stream(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"}) {
+				break
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, exp := setup(t, sse([]string{"a", "b", "c"}, "", 9, 5))
+			ld := withLD(t, exp, map[string]any{})
+			tc.run(h)
+			spans := exp.GetSpans().Snapshots()
+			if len(spans) == 0 {
+				t.Fatal("no spans")
+			}
+			for _, s := range spans {
+				attrs := map[string]any{}
+				for _, a := range s.Attributes() {
+					attrs[string(a.Key)] = a.Value.AsInterface()
+				}
+				if s.Status().Code != codes.Error || attrs["error.type"] != "cancelled" || attrs["launchdarkly.run.cancelled"] != true {
+					t.Errorf("%s = %v %v, want ERROR cancelled", s.Name(), s.Status().Code, attrs["error.type"])
+				}
+				if got := attrs["launchdarkly.stream.abandoned"] == true; got != tc.abandoned {
+					t.Errorf("%s abandoned = %v, want %v", s.Name(), got, tc.abandoned)
+				}
+			}
+			ld.mu.Lock()
+			defer ld.mu.Unlock()
+			for _, c := range ld.tracks {
+				if !strings.HasPrefix(c.Event, "$ld:ai:sdk:") {
+					t.Errorf("a direct call tracked %s", c.Event)
+				}
+			}
+		})
 	}
 }

@@ -120,9 +120,14 @@ type kitHandlerRun struct {
 	judge   *judgeScope // non-nil when this run is a judge call
 	// call is non-nil when this run is the handler of a Config Invoke or
 	// Stream: its usage reaches the call's tracking even when the run
-	// fails, and its failures, cancellations included, are labelled.
+	// fails.
 	call *callScope
 }
+
+// labelled reports whether this run's failures, cancellations included, are
+// labelled with error.type: every run but a judge's, whether it is a Config
+// call's handler or a handler called directly.
+func (r *kitHandlerRun) labelled() bool { return r.call != nil || r.judge == nil }
 
 // kitStartHandlerRun opens the root span, writes model identity, the LD
 // config-association and context-identity attributes (from req.Variables),
@@ -222,8 +227,8 @@ func (r *kitHandlerRun) StartTool(name, callID string) trace.Span {
 }
 
 // EndTool ends a tool span; a non-nil err marks it ERROR with error.type
-// tool_error. A cancellation is no tool failure: on a Config call it is
-// labelled cancelled (see end), elsewhere it gets no error.type.
+// tool_error. A cancellation is no tool failure: outside a judge it is
+// labelled cancelled (see end), in a judge it gets no error.type.
 func (r *kitHandlerRun) EndTool(s trace.Span, err error) { r.end(s, err) }
 
 // ToolArguments records a tool call's arguments on its execute_tool span,
@@ -247,10 +252,11 @@ func (r *kitHandlerRun) end(s trace.Span, err error) {
 	delete(r.tools, s)
 	if err != nil {
 		switch {
-		case r.call != nil && (!tool || isCancelled(r.ctx, err)):
-			// A Config call labels every failure: error.type is the error's
-			// type, or cancelled with launchdarkly.run.cancelled when the
-			// application cancelled the call.
+		case r.labelled() && (!tool || isCancelled(r.ctx, err)):
+			// A Config call, or a handler called directly, labels every
+			// failure: error.type is the error's type, or cancelled with
+			// launchdarkly.run.cancelled when the application cancelled the
+			// call.
 			s.SetAttributes(failureAttributes(r.ctx, err)...)
 		case tool && !errors.Is(err, context.Canceled):
 			// Any failed tool span, the call's own error or a run failing around it;
@@ -309,9 +315,9 @@ func (r *kitHandlerRun) responseModel() string {
 }
 
 // Fail records err on every open span and the root, writing the response
-// model and any usage already reported so partial spend survives. On a
-// Config call each span is labelled by end: error.type and, for a
-// cancellation, launchdarkly.run.cancelled.
+// model and any usage already reported so partial spend survives. Outside a
+// judge each span is labelled by end: error.type and, for a cancellation,
+// launchdarkly.run.cancelled.
 func (r *kitHandlerRun) Fail(err error) {
 	for s := range r.open {
 		if s != r.Root {
@@ -344,11 +350,12 @@ func (r *kitHandlerRun) EndOnPanic() {
 }
 
 // Abandon ends every open span with launchdarkly.stream.abandoned=true when
-// the stream consumer stops reading. On a tracked call (Config, a graph
-// node, or a run under handlerkit.WithCallScope) that is the application
-// cancelling the call, so each span also ends ERROR with error.type
-// cancelled and launchdarkly.run.cancelled=true. Elsewhere (a judge) the
-// status stays UNSET: neither success nor error.
+// the stream consumer stops reading. That is the application cancelling the
+// call, whether it is tracked (Config, a graph node, or a run under
+// handlerkit.WithCallScope) or the handler was called directly, so each span
+// also ends ERROR with error.type cancelled and
+// launchdarkly.run.cancelled=true. In a judge the status stays UNSET:
+// neither success nor error.
 func (r *kitHandlerRun) Abandon() {
 	if r.open[r.Root] {
 		r.Root.SetAttributes(attribute.String("gen_ai.response.model", r.responseModel()))
@@ -358,7 +365,7 @@ func (r *kitHandlerRun) Abandon() {
 	}
 	for s := range r.open {
 		s.SetAttributes(attribute.Bool("launchdarkly.stream.abandoned", true))
-		if r.call != nil {
+		if r.labelled() {
 			s.SetAttributes(attribute.String("error.type", errorTypeCancelled), attribute.Bool("launchdarkly.run.cancelled", true))
 			s.SetStatus(codes.Error, errStreamAbandoned.Error())
 		}

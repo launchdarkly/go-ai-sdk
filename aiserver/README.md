@@ -113,6 +113,10 @@ API errors `ApiError`, AWS errors by their error code (`ThrottlingException`),
 and any other error by its Go type name without package or pointer
 (`errorString` for `errors.New`, seen through `fmt.Errorf` wrapping).
 
+A handler you call directly, outside `Config`, ends its spans the same way
+when it fails or is cancelled, or when you stop reading its stream
+(`launchdarkly.stream.abandoned = true` too), and sends no events.
+
 A handler you build with `CreateHandler` reports the tokens a failed call spent
 by returning `HandlerResult.Usage` with its error, or, from `Stream`, by putting
 `Usage` on the item that carries the error.

@@ -813,7 +813,8 @@ func TestStream(t *testing.T) {
 	}
 
 	assertSpanTree(t, "stream tool loop", exp.GetSpans().Snapshots())
-	// Abandonment: break on the first chunk → spans abandoned, status unset.
+	// Abandonment: break on the first chunk ends every span as a cancellation,
+	// marked abandoned.
 	exp.Reset()
 	for range h.Stream(bg, aiserver.HandlerRequest{Config: cfg(instructions("x"))}) {
 		break
@@ -822,7 +823,8 @@ func TestStream(t *testing.T) {
 		t.Errorf("abandon spans = %v", spanCounts(exp))
 	}
 	for _, s := range exp.GetSpans().Snapshots() {
-		if attrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+		if a := attrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+			a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 			t.Errorf("%s: attrs=%v status=%v", s.Name(), attrs(s), s.Status().Code)
 		}
 	}

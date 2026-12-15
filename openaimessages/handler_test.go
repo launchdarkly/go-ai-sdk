@@ -689,7 +689,8 @@ func TestStream(t *testing.T) {
 			t.Fatalf("spans = %d", len(spans))
 		}
 		for _, s := range spans {
-			if attrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+			if a := attrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+				a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 				t.Errorf("%s: attrs %v status %v", s.Name(), attrs(s), s.Status().Code)
 			}
 		}
