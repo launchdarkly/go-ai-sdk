@@ -372,6 +372,17 @@ func copyPrompt(p Prompt) Prompt {
 // requests run (or go to OnShadowTask with SkipShadows). Shadows need
 // Handlers and a non-empty input. Shutdown cancels background work.
 //
+// A call that returns an error is a failed run: $ld:ai:generation:error and
+// $ld:ai:duration:total once, the root span ERROR with error.type (the
+// provider error's name as the TypeScript and Python SDKs give it, else the
+// error's type) and http.response.status_code when the error has one. A
+// call whose ctx was cancelled or passed its deadline is labelled error.type
+// cancelled with launchdarkly.run.cancelled=true. When call returns a
+// response beside its error and that response reports usage, those tokens
+// are sent too and the root carries them; otherwise a failure sends no token
+// events. The error is returned unchanged. Wrap errors with %w so their
+// type stays visible.
+//
 // On the fallback, Track runs call and records nothing. A call that panics
 // is tracked as a failed run and the panic continues. Track can be called
 // any number of times: each call is its own run. A nil call is an error.
@@ -407,8 +418,18 @@ func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, 
 		chat := run.StartChat(model)
 		resp, callErr = call(run.Context())
 		if callErr != nil {
+			// A response returned beside the error (a stream that reported
+			// usage, then failed) has spent its tokens: the root carries them
+			// and the run sends them beside its error.
+			var spent map[string]any
+			if resp != nil {
+				if partial := readResponse(resp); partial.usage != nil {
+					spent = partial.usage
+					run.AddUsage(kitbase.Partial(partial.spanUsage()))
+				}
+			}
 			run.Fail(callErr)
-			return HandlerResult{}, callErr
+			return HandlerResult{Usage: spent}, callErr
 		}
 		read = readResponse(resp)
 		run.EndChat(chat, read.model, read.spanUsage(), read.finish)
@@ -422,6 +443,7 @@ func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, 
 	res, err := executeAndTrack(ctx, execArgs{
 		configKey: r.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: r.args.Context, handler: h,
 		userInput: input, variables: r.args.Variables, run: bridge.RunOptions{SpanAttributes: spanAttrs},
+		failureRules: true, // a Track call follows the Config rules for failures and cancellation
 	})
 	if err != nil {
 		return resp, callErr

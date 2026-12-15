@@ -323,8 +323,16 @@ variation's prompt or model differs from the code's, the root also carries
 Chat Completions and Responses, Anthropic Messages, Bedrock Converse and
 `llms.ContentResponse` responses, a LangChain-style `{content, usage_metadata}`
 message, or a string; another shape records no output or usage and skips the
-judges. A call that panics is tracked as a failed run and the panic
-continues. `ResolvePrompt` reports `client.resolvePrompt`; `Track` reports
+judges. A call that returns an error follows the rules in
+[Failed and cancelled calls](#failed-and-cancelled-calls): the root span ends
+ERROR with `error.type` (an Anthropic, OpenAI or Gemini SDK error is named as
+the TypeScript and Python SDKs name it, with `http.response.status_code`,
+even though your code calls the SDK directly), or `cancelled` with
+`launchdarkly.run.cancelled = true` when `ctx` was cancelled or passed its
+deadline. When `call` returns a response beside its error and that response
+reports usage, `$ld:ai:tokens:*` are sent for it and the root carries it.
+Wrap errors with `%w` so their type stays visible. A call that panics is
+tracked as a failed run and the panic continues. `ResolvePrompt` reports `client.resolvePrompt`; `Track` reports
 nothing. Content capture follows `ResolvePromptArgs.CaptureContent`, else the
 process default (`Configure`), else on, and gates exactly what it gates for a
 handler.
