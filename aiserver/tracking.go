@@ -204,6 +204,25 @@ type callScope struct {
 	claimed bool
 	usage   kitbase.SpanUsage
 	ok      bool
+	// consumerPanicked is set while a panic from the stream consumer's loop
+	// body unwinds through the handler, so the handler's EndOnPanic ends its
+	// spans as abandoned (cancelled), not as a handler panic.
+	consumerPanicked bool
+}
+
+func (s *callScope) markConsumerPanic() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consumerPanicked = true
+}
+
+func (s *callScope) consumerPanic() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.consumerPanicked
 }
 
 type callScopeKey struct{}
@@ -360,6 +379,13 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 		inYield, tracked, abandoned := false, false, false
 		emit := func(text string) bool {
 			inYield = true
+			defer func() {
+				if inYield && scope != nil {
+					// Still set: the consumer's loop body panicked. This runs
+					// before the panic reaches the handler's EndOnPanic.
+					scope.markConsumerPanic()
+				}
+			}()
 			ok := yield(HandlerStreamEvent{Type: EventChunk, Text: text}, nil)
 			inYield = false
 			return ok
@@ -420,7 +446,9 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 			tracked = true
 			if a.failureRules {
 				// A handler that has no Stream finished before the consumer
-				// stopped, so its whole usage was spent.
+				// stopped, so its whole usage was spent. Its spans already
+				// ended OK, since the provider call itself succeeded; only
+				// the events record the cancellation.
 				a.trackFailure(td, start, rawUsage, scope)
 			}
 			return
