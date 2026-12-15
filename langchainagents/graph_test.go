@@ -123,7 +123,7 @@ func handlersFor(calls *[]string) map[string]aiserver.ToolHandler {
 }
 
 func newRun(def *aiserver.GraphDefinition, opts NativeGraphOptions) *graphRun {
-	return &graphRun{g: must(ToLangGraph(def, &opts)), runID: "run", userCtx: opts.Context, tracking: opts.Context.IsDefined()}
+	return &graphRun{g: must(ToLangGraph(def, &opts)), userCtx: opts.Context, tracking: opts.Context.IsDefined()}
 }
 
 // topology: one StateGraph node per GraphNode, START → root,
@@ -679,7 +679,7 @@ func TestToLangGraphNodeSpansAndPayloads(t *testing.T) {
 		}
 	}
 	for _, c := range ld.events("$ld:ai:generation:success") {
-		if c.data["graphKey"] != "g" || c.data["runId"] != runID || c.data["variationKey"] != "v-"+c.data["modelName"].(string) || c.data["providerName"] != "OpenAI" {
+		if c.data["graphKey"] != "g" || c.data["runId"] == runID || c.data["variationKey"] != "v-"+c.data["modelName"].(string) || c.data["providerName"] != "OpenAI" {
 			t.Errorf("node data = %v", c.data)
 		}
 	}
@@ -757,5 +757,223 @@ func checkNativeGraphFlagEvent(t *testing.T, s sdktrace.ReadOnlySpan) {
 	}
 	if events != 1 {
 		t.Errorf("graph span feature_flag events = %d, want 1", events)
+	}
+}
+
+// Each node entry is its own run: its node-level events (generation,
+// duration, tokens and its tools' tool_call) carry a run id of their own,
+// while every $ld:ai:graph:* event keeps the graph's run id, the one on the
+// launchdarkly.graph span. Invoking the runner twice enters each node twice,
+// so there are four node run ids and two graph run ids.
+func TestToLangGraphNodeRunIDs(t *testing.T) {
+	ld := twoNode()
+	exp := installClient(t, ld)
+	def := resolve("g")
+	ld.resetTracks()
+	var calls []string
+	triage := []scripted{toolTurn("transfer_to_billing", nil)}
+	billing := []scripted{toolTurn("refund", map[string]any{"id": 1}), textTurn("refunded", 5, 2)}
+	fm := map[string]*fakeModel{
+		"triage":  {turns: slices.Concat(triage, triage)},
+		"billing": {turns: slices.Concat(billing, billing)},
+	}
+	g := must(ToLangGraph(def, &NativeGraphOptions{ToolHandlers: handlersFor(&calls), ModelFactory: models(fm), Context: user}))
+	for range 2 {
+		if _, err := g.Invoke(bg, "hello"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spans := spansByName(exp)[kitbase.GraphSpanName]
+	if len(spans) != 2 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{}
+	for _, s := range spans {
+		graphRunIDs[func() string {
+			for _, kv := range s.Attributes() {
+				if kv.Key == "launchdarkly.run.id" {
+					return kv.Value.AsString()
+				}
+			}
+			return ""
+		}()] = true
+	}
+	if len(graphRunIDs) != 2 || graphRunIDs[""] {
+		t.Fatalf("graph run ids = %v, want two distinct", graphRunIDs)
+	}
+	nodeOf := nodeRunIDs(t, ld.tracks, graphRunIDs)
+	counts := perNode(nodeOf)
+	if len(nodeOf) != 4 || counts["triage"] != 2 || counts["billing"] != 2 {
+		t.Errorf("node run ids = %v, want four distinct, two per node", nodeOf)
+	}
+	oneGenerationPerRun(t, ld.tracks, nodeOf)
+	tc := ld.events("$ld:ai:tool_call")
+	if len(tc) != 2 || tc[0].data["runId"] == tc[1].data["runId"] {
+		t.Fatalf("tool_call = %+v, want one per billing entry", tc)
+	}
+	for _, c := range tc {
+		if id, _ := c.data["runId"].(string); nodeOf[id] != "billing" {
+			t.Errorf("tool_call runId = %q, want a billing entry's run id", id)
+		}
+	}
+}
+
+// A node entered twice in one invocation (triage -> billing -> triage) gets a
+// run id per entry: the id ends at the hand-off out.
+func TestToLangGraphReenteredNodeRunIDs(t *testing.T) {
+	handoff := func(k string) any {
+		return map[string]any{"key": k, "handoff": map[string]any{"description": "to " + k}}
+	}
+	// triage has a second child, so its final answer ends the run rather
+	// than moving on to billing again.
+	ld := &fakeLD{variations: map[string]map[string]any{
+		"g":      graphFlag("triage", map[string][]any{"triage": {handoff("billing"), handoff("faq")}, "billing": {handoff("triage")}}),
+		"triage": node("Route", "triage-model"), "billing": node("Bill", "billing-model"), "faq": node("FAQ", "faq-model"),
+	}}
+	exp := installClient(t, ld)
+	def := resolve("g")
+	ld.resetTracks()
+	fm := map[string]*fakeModel{
+		"triage":  {turns: []scripted{toolTurn("transfer_to_billing", nil), textTurn("back", 1, 1)}},
+		"billing": {turns: []scripted{toolTurn("transfer_to_triage", nil)}},
+	}
+	if _, err := must(ToLangGraph(def, &NativeGraphOptions{ModelFactory: models(fm), Context: user})).Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	spans := spansByName(exp)[kitbase.GraphSpanName]
+	if len(spans) != 1 {
+		t.Fatalf("graph spans = %d", len(spans))
+	}
+	graphRunIDs := map[string]bool{graphSpanRunID(spans[0]): true}
+	nodeOf := nodeRunIDs(t, ld.tracks, graphRunIDs)
+	if counts := perNode(nodeOf); len(nodeOf) != 3 || counts["triage"] != 2 || counts["billing"] != 1 {
+		t.Errorf("node run ids = %v, want three distinct: two for triage, one for billing", nodeOf)
+	}
+	oneGenerationPerRun(t, ld.tracks, nodeOf)
+}
+
+func graphSpanRunID(s sdktrace.ReadOnlySpan) string {
+	for _, kv := range s.Attributes() {
+		if kv.Key == "launchdarkly.run.id" {
+			return kv.Value.AsString()
+		}
+	}
+	return ""
+}
+
+// nodeRunIDs maps each node-level event's run id to its node's configKey,
+// checking that each run id belongs to one node and that $ld:ai:graph:*
+// events carry one of graphRunIDs.
+func nodeRunIDs(t *testing.T, tracks []trackCall, graphRunIDs map[string]bool) map[string]string {
+	t.Helper()
+	nodeOf := map[string]string{}
+	for _, tc := range tracks {
+		runID, _ := tc.data["runId"].(string)
+		switch {
+		case strings.HasPrefix(tc.event, "$ld:ai:graph:"):
+			if !graphRunIDs[runID] {
+				t.Errorf("%s runId = %q, want a graph run id %v", tc.event, runID, graphRunIDs)
+			}
+		case strings.HasPrefix(tc.event, "$ld:ai:generation:"), strings.HasPrefix(tc.event, "$ld:ai:tokens:"),
+			strings.HasPrefix(tc.event, "$ld:ai:tool_call"), tc.event == "$ld:ai:duration:total":
+			key, _ := tc.data["configKey"].(string)
+			if tc.data["graphKey"] != "g" {
+				t.Errorf("%s graphKey = %v", tc.event, tc.data["graphKey"])
+			}
+			if runID == "" || graphRunIDs[runID] {
+				t.Errorf("%s (%s) runId = %q, want a node run id", tc.event, key, runID)
+			}
+			if prev, ok := nodeOf[runID]; ok && prev != key {
+				t.Errorf("%s runId %q is used by %s and %s", tc.event, runID, prev, key)
+			}
+			nodeOf[runID] = key
+		}
+	}
+	return nodeOf
+}
+
+func perNode(nodeOf map[string]string) map[string]int {
+	n := map[string]int{}
+	for _, key := range nodeOf {
+		n[key]++
+	}
+	return n
+}
+
+// oneGenerationPerRun checks that each node run id in nodeOf carries exactly
+// one $ld:ai:generation:success, so a node run that hands off, or a node's
+// second entry, cannot lose its generation event behind its other events.
+func oneGenerationPerRun(t *testing.T, tracks []trackCall, nodeOf map[string]string) {
+	t.Helper()
+	gens := map[string]int{}
+	for _, tc := range tracks {
+		if tc.event == "$ld:ai:generation:success" {
+			id, _ := tc.data["runId"].(string)
+			gens[id]++
+		}
+	}
+	for id, key := range nodeOf {
+		if gens[id] != 1 {
+			t.Errorf("%s run %q generation:success = %d, want 1", key, id, gens[id])
+		}
+	}
+}
+
+// A root that calls a tool and then hands off is one node run: its
+// generation, duration and tool_call share one run id, and the leaf's run id
+// differs.
+func TestToLangGraphToolThenHandoffRunIDs(t *testing.T) {
+	ld := twoNode()
+	installClient(t, ld)
+	def := resolve("g")
+	ld.resetTracks()
+	var calls []string
+	fm := map[string]*fakeModel{
+		"triage":  {turns: []scripted{toolTurn("lookup", map[string]any{"id": 1}), toolTurn("transfer_to_billing", nil)}},
+		"billing": {turns: []scripted{textTurn("billed", 1, 1)}},
+	}
+	g := must(ToLangGraph(def, &NativeGraphOptions{ToolHandlers: handlersFor(&calls), ModelFactory: models(fm), Context: user}))
+	if _, err := g.Invoke(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(calls, []string{"lookup"}) {
+		t.Fatalf("calls = %v", calls)
+	}
+	checkToolThenHandoff(t, ld.tracks)
+}
+
+// checkToolThenHandoff checks that triage's generation:success,
+// duration:total and tool_call carry one run id, once each, and that
+// billing's generation:success carries a different one.
+func checkToolThenHandoff(t *testing.T, tracks []trackCall) {
+	t.Helper()
+	ids := map[string]map[string][]string{} // configKey -> event -> run ids
+	for _, tc := range tracks {
+		switch tc.event {
+		case "$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tool_call":
+			key, _ := tc.data["configKey"].(string)
+			id, _ := tc.data["runId"].(string)
+			if ids[key] == nil {
+				ids[key] = map[string][]string{}
+			}
+			ids[key][tc.event] = append(ids[key][tc.event], id)
+		}
+	}
+	root := ids["triage"]
+	var rootID string
+	for _, event := range []string{"$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tool_call"} {
+		got := root[event]
+		if len(got) != 1 || got[0] == "" {
+			t.Fatalf("triage %s run ids = %v, want one", event, got)
+		}
+		if rootID == "" {
+			rootID = got[0]
+		} else if got[0] != rootID {
+			t.Errorf("triage %s runId = %q, want %q (the root's one run id)", event, got[0], rootID)
+		}
+	}
+	leaf := ids["billing"]["$ld:ai:generation:success"]
+	if len(leaf) != 1 || leaf[0] == "" || leaf[0] == rootID {
+		t.Errorf("billing generation:success run ids = %v, want one that differs from triage's %q", leaf, rootID)
 	}
 }
