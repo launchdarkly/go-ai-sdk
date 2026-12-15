@@ -1,7 +1,9 @@
 package openaimessages
 
 import (
+	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/launchdarkly/go-ai-sdk/aiserver"
 	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 )
 
@@ -75,6 +78,30 @@ func TestOpenAIMessagesRunsOnlyItsOwnProvidersShadows(t *testing.T) {
 	ld.mu.Unlock()
 	if !slices.Equal(shadowIDs, []string{"openai-shadow"}) {
 		t.Fatalf("shadow events for %v, want only openai-shadow", shadowIDs)
+	}
+}
+
+func TestOpenAIMessagesRunsAnotherProvidersShadowFromTheRegistry(t *testing.T) {
+	_, client := fakeClient(t, textResp("served", 1, 1), textResp("shadow", 1, 1))
+	installClient(t, shadowFakeLD{&fakeLD{variation: shadowedVariation()}}, tracetest.NewInMemoryExporter())
+	var anthropicCalls atomic.Int32
+	anthropic := &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: "Anthropic", Mode: aiserver.ModeMessages},
+		Invoke: func(context.Context, aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			anthropicCalls.Add(1)
+			return aiserver.HandlerResult{Output: "anthropic shadow"}, nil
+		},
+	}
+	res, err := OpenAIMessages(bg, "cfg", "hi", ldcontext.New("u-1"), &InvokeOptions{
+		Registry: aiserver.NewRegistry(aiserver.RegistryEntries{Handlers: []*aiserver.ProviderHandler{anthropic}}),
+		Handler:  Options{Client: client},
+	})
+	if err != nil || res.Response != "served" {
+		t.Fatalf("response %+v, err %v", res, err)
+	}
+	bridge.WaitShadows()
+	if got := anthropicCalls.Load(); got != 1 {
+		t.Fatalf("registry Anthropic handler called %d times, want 1", got)
 	}
 }
 

@@ -117,9 +117,9 @@ type InvokeOptions struct {
 //
 // It runs the config's sampled shadow requests in the background, as
 // aiserver.Config does, each bounded by ShadowTimeout. It passes only its
-// own handler, so only a shadow whose variation is a OpenAI agent config
-// runs; a shadow on any other provider or mode is skipped with a debug log.
-// To run those, call aiserver.Config with a handler for each provider.
+// own handler, so a shadow whose variation is an OpenAI agent config runs; a
+// shadow on any other provider or mode runs only if opts.Registry has a
+// handler for it, and is otherwise skipped with a debug log.
 func OpenAIAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("openai-agents.openaiAgents", PackageName, PackageVersion)
 	if opts == nil {

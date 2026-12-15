@@ -127,8 +127,8 @@ type InvokeOptions struct {
 // It runs the config's sampled shadow requests in the background, as
 // aiserver.Config does, each bounded by ShadowTimeout. It passes only its
 // own handler, which serves every provider in messages mode, so a shadow
-// whose variation is in agent mode is skipped with a debug log. To run
-// those, call aiserver.Config with a handler for each mode.
+// whose variation is in agent mode runs only if opts.Registry has a handler
+// for it, and is otherwise skipped with a debug log.
 func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("langchain-messages.langchainMessages", PackageName, PackageVersion)
 	if opts == nil {
