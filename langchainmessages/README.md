@@ -164,15 +164,18 @@ type Options struct {
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error)
 
 type InvokeOptions struct {
-	ToolHandlers map[string]aiserver.ToolHandler
-	Registry     *aiserver.Registry
-	SkipJudges   bool
-	SkipShadows  bool
-	Variables    map[string]any
-	Handler      Options
+	ToolHandlers  map[string]aiserver.ToolHandler
+	Registry      *aiserver.Registry
+	SkipJudges    bool
+	SkipShadows   bool
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
+
+`LangChainMessages` runs the config's sampled shadow requests in the background, each bounded by `ShadowTimeout` (zero means 30 seconds; a negative value is an error). It passes only its own handler, which serves every provider in messages mode, so a shadow in agent mode runs only if `Registry` has a handler for it, and is otherwise skipped with a debug log.
 
 `config.outputFormat` (blocking only): with no callable tools the model runs in JSON mode with
 the schema in the system prompt (built-in OpenAI models also bind a `json_schema`

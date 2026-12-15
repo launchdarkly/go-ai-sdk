@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/openai/openai-go/v3"
@@ -102,6 +103,9 @@ type InvokeOptions struct {
 	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
 	// instead of running them in the background.
 	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to the config.
 	Variables map[string]any
 	// Handler configures the handler built for this call.
@@ -110,6 +114,12 @@ type InvokeOptions struct {
 
 // OpenAIAgents invokes configKey through a fresh OpenAI agent handler
 // (openaiAgents). opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, so a shadow whose variation is an OpenAI agent config runs; a
+// shadow on any other provider or mode runs only if opts.Registry has a
+// handler for it, and is otherwise skipped with a debug log.
 func OpenAIAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("openai-agents.openaiAgents", PackageName, PackageVersion)
 	if opts == nil {
@@ -118,7 +128,7 @@ func OpenAIAgents(ctx context.Context, configKey, userInput string, userCtx ldco
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{newHandler(opts.Handler)},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
-		SkipShadows: opts.SkipShadows,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 

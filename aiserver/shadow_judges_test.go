@@ -1,4 +1,4 @@
-package shadowrequests
+package aiserver_test
 
 import (
 	"context"
@@ -78,11 +78,9 @@ func (f *shadowLD) metrics(event string) []trackedEvent {
 	return out
 }
 
-func judgedTask(t *testing.T, handlers []*aiserver.ProviderHandler, opts ShadowOptions) ShadowTask {
+func judgedTask(t *testing.T, handlers []*aiserver.ProviderHandler, shadowTimeout time.Duration) aiserver.ShadowTask {
 	t.Helper()
-	var tasks []ShadowTask
-	opts.OnTask = func(task ShadowTask) { tasks = append(tasks, task) }
-	invokeAndWait(t, mustShadow(t, handlers, opts))
+	tasks := invokeAndWait(t, deferredConfig(handlers, shadowTimeout)).ShadowTasks
 	if len(tasks) != 1 {
 		t.Fatalf("tasks %d", len(tasks))
 	}
@@ -90,7 +88,7 @@ func judgedTask(t *testing.T, handlers []*aiserver.ProviderHandler, opts ShadowO
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded ShadowTask
+	var decoded aiserver.ShadowTask
 	if err := json.Unmarshal(b, &decoded); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +105,7 @@ func must(b []byte, err error) []byte {
 func TestShadowJudgeScoresTheShadowResponse(t *testing.T) {
 	f := installJudged(t, 1, false)
 	j := newJudged()
-	resp := invokeAndWait(t, mustShadow(t, j.handlers(), ShadowOptions{}))
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers()}))
 	if j.judge.count() != 1 {
 		t.Fatalf("judge calls %d", j.judge.count())
 	}
@@ -145,7 +143,7 @@ func TestShadowJudgeScoresTheShadowResponse(t *testing.T) {
 func TestServedJudgeEventsCarryNoShadowField(t *testing.T) {
 	f := installJudged(t, 1, true)
 	j := newJudged()
-	invokeAndWait(t, mustShadow(t, j.handlers(), ShadowOptions{}))
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers()}))
 	scores := append(f.metrics(judgeMetric), f.metrics(shadowJudgeMetric)...)
 	if len(f.metrics(judgeMetric)) != 1 || len(scores) != 2 {
 		t.Fatalf("judge metrics %+v, want one for A on %s and one for B on %s", scores, judgeMetric, shadowJudgeMetric)
@@ -175,8 +173,8 @@ func TestShadowJudgeSamplingRate(t *testing.T) {
 	}{{0, 0}, {1, 1}} {
 		f := installJudged(t, tc.rate, false)
 		j := newJudged()
-		task := judgedTask(t, j.handlers(), ShadowOptions{})
-		res := RunShadow(context.Background(), task, j.handlers())
+		task := judgedTask(t, j.handlers(), 0)
+		res := runShadow(t, context.Background(), task, j.handlers())
 		if res.Error != "" || j.judge.count() != tc.calls || len(f.metrics(shadowJudgeMetric)) != tc.calls {
 			t.Fatalf("rate %v: error %q, judge calls %d", tc.rate, res.Error, j.judge.count())
 		}
@@ -199,8 +197,8 @@ func TestNoShadowJudgeWhenTheShadowFails(t *testing.T) {
 			f := installJudged(t, 1, false)
 			j := newJudged()
 			set(j.b)
-			task := judgedTask(t, j.handlers(), ShadowOptions{Timeout: 30 * time.Millisecond})
-			res := RunShadow(context.Background(), task, j.handlers())
+			task := judgedTask(t, j.handlers(), 30*time.Millisecond)
+			res := runShadow(t, context.Background(), task, j.handlers())
 			if res.Error == "" || j.judge.count() != 0 || len(f.metrics(shadowJudgeMetric)) != 0 || res.JudgeResults != nil {
 				t.Fatalf("error %q, judge calls %d, results %v", res.Error, j.judge.count(), res.JudgeResults)
 			}
@@ -214,8 +212,8 @@ func TestNoShadowJudgeWhenTheShadowFails(t *testing.T) {
 func TestNoShadowJudgeWithoutAMatchingShadowHandler(t *testing.T) {
 	installJudged(t, 1, false)
 	j := newJudged()
-	task := judgedTask(t, j.handlers(), ShadowOptions{})
-	res := RunShadow(context.Background(), task, []*aiserver.ProviderHandler{j.judge.handler("JudgeCo")})
+	task := judgedTask(t, j.handlers(), 0)
+	res := runShadow(t, context.Background(), task, []*aiserver.ProviderHandler{j.judge.handler("JudgeCo")})
 	if res.Error == "" || j.judge.count() != 0 {
 		t.Fatalf("error %q, judge calls %d", res.Error, j.judge.count())
 	}
@@ -230,8 +228,8 @@ func TestAShadowJudgeFailureIsNotAShadowFailure(t *testing.T) {
 			f := installJudged(t, 1, false)
 			j := newJudged()
 			set(j.judge)
-			task := judgedTask(t, j.handlers(), ShadowOptions{})
-			res := RunShadow(context.Background(), task, j.handlers())
+			task := judgedTask(t, j.handlers(), 0)
+			res := runShadow(t, context.Background(), task, j.handlers())
 			if res.Error != "" || res.JudgeResults != nil || j.judge.count() != 1 {
 				t.Fatalf("error %q, results %v, judge calls %d", res.Error, res.JudgeResults, j.judge.count())
 			}
@@ -252,8 +250,8 @@ func TestShadowTimeoutCoversOnlyTheShadowHandler(t *testing.T) {
 	installJudged(t, 1, false)
 	j := newJudged()
 	j.judge.delay = 150 * time.Millisecond
-	task := judgedTask(t, j.handlers(), ShadowOptions{Timeout: 50 * time.Millisecond})
-	res := RunShadow(context.Background(), task, j.handlers())
+	task := judgedTask(t, j.handlers(), 50*time.Millisecond)
+	res := runShadow(t, context.Background(), task, j.handlers())
 	if res.Error != "" || res.JudgeResults["quality"].Score != 0.8 {
 		t.Fatalf("error %q, results %v", res.Error, res.JudgeResults)
 	}
@@ -262,11 +260,7 @@ func TestShadowTimeoutCoversOnlyTheShadowHandler(t *testing.T) {
 func TestSkipJudgesDoesNotSkipShadowJudges(t *testing.T) {
 	f := installJudged(t, 1, true)
 	j := newJudged()
-	s, err := ShadowConfig(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers(), SkipJudges: true}, ShadowOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp := invokeAndWait(t, s)
+	resp := invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers(), SkipJudges: true}))
 	if len(resp.JudgeTasks) != 1 {
 		t.Fatalf("A's judge tasks %d", len(resp.JudgeTasks))
 	}
@@ -281,7 +275,7 @@ func TestInvokeReturnsBeforeTheShadowJudgeRuns(t *testing.T) {
 	j := newJudged()
 	j.judge.delay = 300 * time.Millisecond
 	start := time.Now()
-	resp, err := mustShadow(t, j.handlers(), ShadowOptions{}).Invoke(context.Background(), "hello", shadowUser)
+	resp, err := aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers()}).Invoke(context.Background(), "hello", shadowUser)
 	if err != nil || resp.Response != "served" {
 		t.Fatalf("response %v, error %v", resp.Response, err)
 	}
@@ -298,14 +292,14 @@ func TestBackgroundAndDeferredShadowJudgesAgree(t *testing.T) {
 	judgeEvents := func(f *shadowLD) []trackedEvent { return withoutRunID(f.metrics(shadowJudgeMetric)) }
 	f := installJudged(t, 1, false)
 	j := newJudged()
-	invokeAndWait(t, mustShadow(t, j.handlers(), ShadowOptions{}))
+	invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: j.handlers()}))
 	background := judgeEvents(f)
 	_ = aiserver.Shutdown(context.Background())
 
 	f = installJudged(t, 1, false)
 	j = newJudged()
-	task := judgedTask(t, j.handlers(), ShadowOptions{})
-	RunShadow(context.Background(), task, j.handlers())
+	task := judgedTask(t, j.handlers(), 0)
+	runShadow(t, context.Background(), task, j.handlers())
 	deferred := judgeEvents(f)
 	if len(background) != 1 || !reflect.DeepEqual(background, deferred) {
 		t.Fatalf("background %+v\ndeferred %+v", background, deferred)
@@ -313,14 +307,14 @@ func TestBackgroundAndDeferredShadowJudgesAgree(t *testing.T) {
 }
 
 func TestShadowResultJudgeResultsRoundTripJSON(t *testing.T) {
-	in := ShadowResult{TrackData: map[string]any{"isShadow": true},
+	in := aiserver.ShadowResult{TrackData: map[string]any{"isShadow": true},
 		JudgeResults: map[string]aiserver.JudgeResult{"quality": {Score: 0.8, Response: "good"}}}
 	b, _ := json.Marshal(in)
-	var out ShadowResult
+	var out aiserver.ShadowResult
 	if err := json.Unmarshal(b, &out); err != nil || !reflect.DeepEqual(in, out) {
 		t.Fatalf("round trip %+v, %v", out, err)
 	}
-	b, _ = json.Marshal(ShadowResult{})
+	b, _ = json.Marshal(aiserver.ShadowResult{})
 	if string(b) != string(must(json.Marshal(struct {
 		Usage     aiserver.TokenUsage `json:"usage"`
 		TrackData map[string]any      `json:"trackData"`
@@ -360,8 +354,8 @@ func TestAFailingFirstShadowJudgeLeavesTheShadowResultIntact(t *testing.T) {
 			f, j, boom, handlers := installTwoJudges(t)
 			set(boom)
 
-			task := judgedTask(t, handlers, ShadowOptions{})
-			res := RunShadow(context.Background(), task, handlers)
+			task := judgedTask(t, handlers, 0)
+			res := runShadow(t, context.Background(), task, handlers)
 			if res.Error != "" || res.Usage.Total != 7 {
 				t.Fatalf("error %q, usage %+v", res.Error, res.Usage)
 			}
@@ -411,18 +405,18 @@ func TestShadowJudgesAfterAMidRunShutdownStartNoClient(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Setenv("LD_SDK_KEY", "sdk-not-a-real-key")
 				f, j, boom, handlers := installTwoJudges(t)
-				var res ShadowResult
+				var res aiserver.ShadowResult
 				if deferred {
-					task := judgedTask(t, handlers, ShadowOptions{})
+					task := judgedTask(t, handlers, 0)
 					tc.in(j, boom).before = shutdown
 					start := time.Now()
-					res = RunShadow(context.Background(), task, handlers)
+					res = runShadow(t, context.Background(), task, handlers)
 					if time.Since(start) > time.Second {
 						t.Fatalf("RunShadow took %v", time.Since(start))
 					}
 				} else {
 					tc.in(j, boom).before = shutdown
-					invokeAndWait(t, mustShadow(t, handlers, ShadowOptions{}))
+					invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: handlers}))
 				}
 				if j.b.count() != 1 || boom.count() != tc.boomCalls || j.judge.count() != 0 {
 					t.Fatalf("shadow calls %d, boom calls %d, quality calls %d", j.b.count(), boom.count(), j.judge.count())
@@ -444,16 +438,16 @@ func TestShadowJudgesAfterAMidRunShutdownStartNoClient(t *testing.T) {
 func TestADeferredShadowJudgeSeesTheTaskConversationID(t *testing.T) {
 	installJudged(t, 1, false)
 	j := newJudged()
-	var tasks []ShadowTask
-	s := mustShadow(t, j.handlers(), ShadowOptions{OnTask: func(task ShadowTask) { tasks = append(tasks, task) }})
-	if _, err := s.Invoke(aiserver.WithConversationID(context.Background(), "conv-1"), "hello", shadowUser); err != nil {
+	resp, err := deferredConfig(j.handlers(), 0).Invoke(aiserver.WithConversationID(context.Background(), "conv-1"), "hello", shadowUser)
+	if err != nil {
 		t.Fatal(err)
 	}
+	tasks := resp.ShadowTasks
 	if len(tasks) != 1 {
 		t.Fatalf("tasks %d", len(tasks))
 	}
 	b := must(json.Marshal(tasks[0]))
-	var decoded ShadowTask
+	var decoded aiserver.ShadowTask
 	if err := json.Unmarshal(b, &decoded); err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +455,7 @@ func TestADeferredShadowJudgeSeesTheTaskConversationID(t *testing.T) {
 	rec := conversationSpans(t)
 	j.judge.span = true
 	worker := aiserver.WithConversationID(context.Background(), "worker-conversation")
-	if res := RunShadow(worker, decoded, j.handlers()); res.Error != "" || j.judge.count() != 1 {
+	if res := runShadow(t, worker, decoded, j.handlers()); res.Error != "" || j.judge.count() != 1 {
 		t.Fatalf("error %q, judge calls %d", res.Error, j.judge.count())
 	}
 	if got := spanConversations(rec); !slices.Equal(got, []string{"conv-1"}) {

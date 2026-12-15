@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 
@@ -111,6 +112,9 @@ type InvokeOptions struct {
 	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
 	// instead of running them in the background.
 	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to Config.
 	Variables map[string]any
 	// Handler configures the handler the wrapper builds.
@@ -119,6 +123,12 @@ type InvokeOptions struct {
 
 // LangChainMessages invokes configKey through a fresh LangChain messages
 // handler. opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, which serves every provider in messages mode, so a shadow
+// whose variation is in agent mode runs only if opts.Registry has a handler
+// for it, and is otherwise skipped with a debug log.
 func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("langchain-messages.langchainMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -131,7 +141,7 @@ func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
-		SkipShadows: opts.SkipShadows,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 

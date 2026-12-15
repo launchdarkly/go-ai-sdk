@@ -157,8 +157,8 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
 7. Shadow requests (`shadow.go`). A run with no `RunOptions.Variation`
    evaluates its flag through `shadowEval.variation`: `JSONVariationDetail`
    when the client has it (type assertion; `LDClient` does not declare it),
-   recording the reason and removing `shadowConfiguration` before the served
-   variation (A) runs. After A and its judges succeed, `selectShadowTasks` picks
+   recording the reason and removing the `shadowConfiguration` key (even when
+   it is null) before the served variation (A) runs. After A and its judges succeed, `selectShadowTasks` picks
    the slot (rule id or `fallthrough`), drops expired, unsampled, invalid and
    unroutable entries, and builds `ShadowTask`s with A's `runId` and variation
    key. With `SkipShadows` they go on `ProviderResponse.ShadowTasks` / the done

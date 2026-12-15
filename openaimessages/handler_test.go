@@ -812,7 +812,7 @@ func TestModelParameters(t *testing.T) {
 
 // installClient makes fake the LD client with a fresh reported-usage set and
 // routes spans to exp.
-func installClient(t *testing.T, fake *fakeLD, exp *tracetest.InMemoryExporter) {
+func installClient(t *testing.T, fake aiserver.LDClient, exp *tracetest.InMemoryExporter) {
 	t.Helper()
 	_ = aiserver.Shutdown(bg)
 	if _, err := aiserver.InitWithClient(bg, fake, aiserver.InitOptions{OTLPEndpoint: "http://127.0.0.1:1/v1/traces"}); err != nil {
