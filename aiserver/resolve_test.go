@@ -1449,3 +1449,30 @@ func TestResolvePromptEmptyInstructionsWithMessages(t *testing.T) {
 		}
 	})
 }
+
+// Only an absent instructions key and absent or empty messages define no
+// prompt: malformed instructions or messages still make the variation
+// invalid, so the code runs untracked.
+func TestResolvePromptMalformedPromptFieldsAreInvalid(t *testing.T) {
+	for name, strip := range map[string]func(v map[string]any){
+		"numeric instructions": func(v map[string]any) { v["instructions"] = 3.0 },
+		"object instructions":  func(v map[string]any) { v["instructions"] = map[string]any{"text": "x"} },
+		"array instructions":   func(v map[string]any) { v["instructions"] = []any{"x"} },
+		"boolean instructions": func(v map[string]any) { v["instructions"] = true },
+		"messages not a list":  func(v map[string]any) { delete(v, "instructions"); v["messages"] = "x" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := otherVariation(nil)
+			strip(v)
+			d := withResolveFake(t, map[string]any{"cfg": v})
+			rp, _ := ResolvePrompt(bg, codeArgs())
+			if rp.Source != ResolvedSourceFallback || rp.Model != "gpt-code" {
+				t.Errorf("source %s model %s, want the code's fallback", rp.Source, rp.Model)
+			}
+			_, _ = rp.Track(bg, "hi", okCall(anthropicResponse()))
+			if n := len(aiEvents(d.fakeLD)); n != 0 {
+				t.Errorf("an invalid variation tracked %d events", n)
+			}
+		})
+	}
+}

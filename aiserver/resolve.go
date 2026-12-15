@@ -306,9 +306,18 @@ func parsePromptVariation(raw any) (AiConfig, error) {
 	if !ok {
 		return kitParseAiConfig(raw)
 	}
-	_, hasInstructions := obj["instructions"].(string)
-	msgs, _ := obj["messages"].([]any)
-	if hasInstructions || len(msgs) > 0 {
+	// Only an absent (or null) instructions key and absent, null or empty
+	// messages define no prompt; a malformed value of either still fails.
+	if obj["instructions"] != nil {
+		return kitParseAiConfig(raw)
+	}
+	switch m := obj["messages"].(type) {
+	case nil:
+	case []any:
+		if len(m) > 0 {
+			return kitParseAiConfig(raw)
+		}
+	default:
 		return kitParseAiConfig(raw)
 	}
 	withEmpty := maps.Clone(obj)
