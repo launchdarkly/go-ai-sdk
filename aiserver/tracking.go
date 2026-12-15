@@ -3,11 +3,12 @@ package aiserver
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"iter"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -91,6 +92,11 @@ type execArgs struct {
 	graphKey  string
 	history   []Message
 	run       bridge.RunOptions
+	// configCall marks a Config Invoke or Stream. Its failed or cancelled
+	// call sends the tokens spent before it failed, and a stream whose
+	// consumer stops reading is tracked as a failure. Judges and graph
+	// nodes leave it false and keep their own rules.
+	configCall bool
 }
 
 // execResult is one tracked invocation's outcome.
@@ -180,21 +186,95 @@ func (a execArgs) prepare() (TrackData, HandlerRequest, *trajectory.Recorder) {
 	}, rec
 }
 
-func trackOutcome(userCtx ldcontext.Context, td TrackData, start time.Time, err error) {
+func trackSuccess(userCtx ldcontext.Context, td TrackData, start time.Time) {
 	track("$ld:ai:duration:total", userCtx, td, float64(time.Since(start).Milliseconds()))
-	if err != nil {
-		track("$ld:ai:generation:error", userCtx, td, 1)
-		return
-	}
 	track("$ld:ai:generation:success", userCtx, td, 1)
+}
+
+// errStreamAbandoned is the failure of a stream whose consumer stopped
+// reading before the done event. It is tracked, never returned.
+var errStreamAbandoned = errors.New("cancelled: the stream consumer stopped reading")
+
+// callScope links one Config call to the handler kit run its handler opens,
+// so the tokens the run reported before a failure, or before the consumer
+// stopped reading, reach the call's tracking. A shadow's deadline returns
+// while its handler may still be running, hence the lock.
+type callScope struct {
+	mu      sync.Mutex
+	claimed bool
+	usage   kitbase.SpanUsage
+	ok      bool
+}
+
+type callScopeKey struct{}
+
+func withCallScope(ctx context.Context) (context.Context, *callScope) {
+	s := &callScope{}
+	return context.WithValue(ctx, callScopeKey{}, s), s
+}
+
+// claimCallScope returns ctx's call scope to the first handler run started
+// in it, and nil to any other: a run a tool starts under the handler's
+// context is not the call's handler.
+func claimCallScope(ctx context.Context) *callScope {
+	s, _ := ctx.Value(callScopeKey{}).(*callScope)
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimed {
+		return nil
+	}
+	s.claimed = true
+	return s
+}
+
+func (s *callScope) add(u kitbase.SpanUsage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usage.Add(u)
+	if !u.Unreported {
+		s.ok = true
+	}
+}
+
+// spentUsage is what a failed call spent: the usage its handler returned
+// with the error (an InvokeFunc's HandlerResult.Usage, or the Usage on a
+// StreamFunc's error item), else the usage the handler's kit run reported.
+// The zero TokenUsage when neither has any.
+func spentUsage(raw map[string]any, s *callScope) TokenUsage {
+	if raw != nil {
+		return kitParseUsage(raw)
+	}
+	if s == nil {
+		return TokenUsage{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.ok {
+		return TokenUsage{}
+	}
+	return TokenUsage{Input: s.usage.Input, Output: s.usage.Output, Total: s.usage.Input + s.usage.Output}
+}
+
+// trackFailure tracks a failed or cancelled call: duration and
+// generation:error once, then, on a Config call, the tokens it spent before
+// it failed. A failure before any usage sends no token events.
+func (a execArgs) trackFailure(td TrackData, start time.Time, raw map[string]any, s *callScope) {
+	track("$ld:ai:duration:total", a.userCtx, td, float64(time.Since(start).Milliseconds()))
+	track("$ld:ai:generation:error", a.userCtx, td, 1)
+	if a.configCall {
+		trackTokens(a.userCtx, td, spentUsage(raw, s))
+	}
 }
 
 // trackPanic, deferred around a handler call, tracks a panicking handler as
 // a failed generation and re-panics: Go's panic is the handler's other
 // error path, and the caller's own recovery must still see it.
-func trackPanic(userCtx ldcontext.Context, td TrackData, start time.Time) {
+func (a execArgs) trackPanic(td TrackData, start time.Time, s *callScope) {
 	if r := recover(); r != nil {
-		trackOutcome(userCtx, td, start, fmt.Errorf("handler panicked: %v", r))
+		a.trackFailure(td, start, nil, s)
 		panic(r)
 	}
 }
@@ -211,18 +291,28 @@ func trackTokens(userCtx ldcontext.Context, td TrackData, u TokenUsage) {
 	}
 }
 
+// scope gives a Config call's handler a call scope; other calls get none.
+func (a execArgs) scope(ctx context.Context) (context.Context, *callScope) {
+	if !a.configCall {
+		return ctx, nil
+	}
+	return withCallScope(ctx)
+}
+
 func executeAndTrack(ctx context.Context, a execArgs) (execResult, error) {
 	td, req, rec := a.prepare()
 	ctx = bindCall(ctx, a.handler.CaptureContent)
+	ctx, scope := a.scope(ctx)
 	start := time.Now()
 	res, err := func() (HandlerResult, error) {
-		defer trackPanic(a.userCtx, td, start)
+		defer a.trackPanic(td, start, scope)
 		return a.handler.Invoke(ctx, req)
 	}()
-	trackOutcome(a.userCtx, td, start, err)
 	if err != nil {
+		a.trackFailure(td, start, res.Usage, scope)
 		return execResult{TrackData: td, Trajectory: rec.Render()}, err
 	}
+	trackSuccess(a.userCtx, td, start)
 	usage := kitParseUsage(res.Usage)
 	trackTokens(a.userCtx, td, usage)
 	if res.Output == nil {
@@ -251,19 +341,24 @@ type streamDone struct {
 }
 
 // executeAndStream yields chunk events; done is filled in after the stream
-// completes. It falls back to Invoke when the handler has no Stream. An
-// abandoned stream tracks neither success nor error.
+// completes. It falls back to Invoke when the handler has no Stream. On a
+// Config call a stream whose consumer stops reading, by breaking out of the
+// loop or panicking in its body, is tracked as a failure with the tokens
+// spent so far; elsewhere (a graph node) an abandoned stream tracks neither
+// success nor error.
 func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Seq2[HandlerStreamEvent, error] {
 	return func(yield func(HandlerStreamEvent, error) bool) {
 		td, req, rec := a.prepare()
 		ctx := bindCall(ctx, a.handler.CaptureContent)
+		ctx, scope := a.scope(ctx)
 		start := time.Now()
 		var full strings.Builder
 		var rawUsage map[string]any
 		var err error
 		// A panic raised by the consumer's loop body passes through emit; it
-		// is not a handler failure, so only other panics are tracked.
-		inYield, tracked := false, false
+		// is not a handler failure but the consumer stopping, so it is
+		// tracked as abandonment, and only other panics as handler failures.
+		inYield, tracked, abandoned := false, false, false
 		emit := func(text string) bool {
 			inYield = true
 			ok := yield(HandlerStreamEvent{Type: EventChunk, Text: text}, nil)
@@ -271,11 +366,17 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 			return ok
 		}
 		defer func() {
-			if tracked || inYield {
+			if tracked {
+				return
+			}
+			if inYield {
+				if a.configCall {
+					a.trackFailure(td, start, nil, scope)
+				}
 				return // recover is not called, so the panic continues
 			}
 			if r := recover(); r != nil {
-				trackOutcome(a.userCtx, td, start, fmt.Errorf("handler panicked: %v", r))
+				a.trackFailure(td, start, nil, scope)
 				panic(r)
 			}
 		}()
@@ -283,13 +384,14 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 			for ev, e := range a.handler.Stream(ctx, req) {
 				if e != nil {
 					err = e
+					rawUsage = ev.Usage // tokens spent before the failure, when the handler reports them
 					break
 				}
 				switch ev.Type {
 				case EventChunk:
 					full.WriteString(ev.Text)
 					if !emit(ev.Text) {
-						return
+						abandoned = true
 					}
 				case EventDone:
 					if ev.Output != nil {
@@ -298,24 +400,39 @@ func executeAndStream(ctx context.Context, a execArgs, done *streamDone) iter.Se
 					}
 					rawUsage = ev.Usage
 				}
+				if abandoned {
+					break
+				}
 			}
 		} else {
 			var res HandlerResult
 			res, err = a.handler.Invoke(ctx, req)
+			rawUsage = res.Usage
 			if err == nil {
 				full.WriteString(outputString(res.Output)) // streaming ignores outputFormat
-				rawUsage = res.Usage
 				if full.Len() > 0 && !emit(full.String()) {
-					return
+					abandoned = true
 				}
 			}
 		}
-		trackOutcome(a.userCtx, td, start, err)
+		if abandoned {
+			// The handler has returned: it saw yield report false and ended its
+			// spans before the range loop above exited.
+			tracked = true
+			if a.configCall {
+				// A handler that has no Stream finished before the consumer
+				// stopped, so its whole usage was spent.
+				a.trackFailure(td, start, rawUsage, scope)
+			}
+			return
+		}
 		tracked = true
 		if err != nil {
+			a.trackFailure(td, start, rawUsage, scope)
 			yield(HandlerStreamEvent{}, err)
 			return
 		}
+		trackSuccess(a.userCtx, td, start)
 		usage := kitParseUsage(rawUsage)
 		trackTokens(a.userCtx, td, usage)
 		*done = streamDone{response: full.String(), usage: usage, td: td, trajectory: rec.Render()}

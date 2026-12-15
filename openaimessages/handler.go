@@ -245,6 +245,10 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			return "", usage, true, nil
 		}
 		if terr != nil {
+			if resp != nil { // a failed response can report the tokens it spent
+				usage.Add(resp.Usage)
+				r.AddUsage(kitbase.Partial(openaiwire.Usage(resp.Usage)))
+			}
 			r.Fail(terr)
 			return "", usage, false, terr
 		}
@@ -297,7 +301,7 @@ func (h *handler) turn(ctx context.Context, params responses.ResponseNewParams, 
 		return onText(t)
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("openaimessages: responses.stream: %w", err)
+		return resp, false, fmt.Errorf("openaimessages: responses.stream: %w", err)
 	}
 	return resp, stopped, nil
 }

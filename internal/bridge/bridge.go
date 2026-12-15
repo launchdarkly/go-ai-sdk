@@ -177,3 +177,6 @@ var GraphUserContext any
 
 // TrackNativeTool is func(*aiserver.NativeTool).
 var TrackNativeTool any
+
+// RegisterErrorClassifier is func(name string, fn func(error) (errorType string, statusCode int, ok bool)).
+var RegisterErrorClassifier any

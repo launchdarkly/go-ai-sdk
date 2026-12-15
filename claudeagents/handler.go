@@ -324,6 +324,11 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 			msg, stopped, terr = a.turn(r.Context(), params, q.reqOpts, onText)
 		}
 		res.usage.Add(msg.Usage)
+		if stopped || terr != nil {
+			// A stream reports input usage when it starts, so a turn that fails
+			// or is abandoned part way has already spent tokens.
+			r.AddUsage(kitbase.Partial(anthropicwire.SpanUsage(msg.Usage)))
+		}
 		if stopped {
 			r.Abandon()
 			res.abandoned = true

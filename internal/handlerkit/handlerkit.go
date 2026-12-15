@@ -80,4 +80,9 @@ var (
 	// TrackNativeTool records a native tool call. It is a no-op on an
 	// unwrapped NativeTool.
 	TrackNativeTool, _ = bridge.TrackNativeTool.(func(*aiserver.NativeTool))
+	// RegisterErrorClassifier installs a provider error classifier under
+	// name. A failed span's error.type and http.response.status_code come
+	// from the first classifier that knows the error. Wire packages register
+	// theirs at init, so core never imports a provider SDK.
+	RegisterErrorClassifier, _ = bridge.RegisterErrorClassifier.(func(name string, fn func(error) (errorType string, statusCode int, ok bool)))
 )
