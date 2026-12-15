@@ -237,6 +237,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: "openai", RequestModel: model,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	callable := handlerkit.CallableTools(req.Config, req.ToolHandlers)
 	params := newParams(req.Config, toInput(p))
@@ -259,6 +260,10 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			return "", usage, true, nil
 		}
 		if terr != nil {
+			if resp != nil { // a failed response can report the tokens it spent
+				usage.Add(resp.Usage)
+				r.AddUsage(kitbase.Partial(openaiwire.Usage(resp.Usage)))
+			}
 			r.Fail(terr)
 			return "", usage, false, terr
 		}
@@ -311,7 +316,7 @@ func (h *handler) turn(ctx context.Context, params responses.ResponseNewParams, 
 		return onText(t)
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("openaimessages: responses.stream: %w", err)
+		return resp, false, fmt.Errorf("openaimessages: responses.stream: %w", err)
 	}
 	return resp, stopped, nil
 }

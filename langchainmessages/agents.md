@@ -70,7 +70,8 @@ func LangChainMessages(ctx, configKey, userInput string, userCtx ldcontext.Conte
   The handler returns `{input_tokens, output_tokens}` with cache-inclusive input.
 - **Streaming** — `llms.WithStreamingFunc`; each text chunk is one `chunk` event. Breaking out
   of the iterator makes the callback return an error, which stops the provider stream, and the
-  spans end as abandoned. `done.output` is every turn's text joined.
+  spans end as abandoned, ERROR with `error.type` `cancelled` (UNSET in a judge).
+  `done.output` is every turn's text joined.
 
 ## OTel setup
 

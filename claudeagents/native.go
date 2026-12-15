@@ -115,6 +115,7 @@ func (g *GraphRunner) Invoke(ctx context.Context, input string, opts ...aiserver
 	run.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
 		run.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
+		span.SetAttributes(handlerkit.FailureAttributes(ctx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return aiserver.GraphResponse{}, err
@@ -278,12 +279,16 @@ func (r *graphRun) runNode(ctx context.Context, sa *subAgent, input string, hist
 		tools = handlerkit.WrapToolHandlers(tools, r.userCtx, td)
 	}
 	start := time.Now()
+	ctx, spent := handlerkit.WithCallScope(ctx) // the node's spans label its failure; spent is what it cost
 	res, err := r.agent.run(ctx, aiserver.HandlerRequest{
 		Config: n.Config, UserInput: input, Variables: vars, History: history, ToolHandlers: tools,
 	}, sa.tools, true, nil)
 	r.nodeEvent("$ld:ai:duration:total", td, float64(time.Since(start).Milliseconds()))
 	if err != nil {
 		r.nodeEvent("$ld:ai:generation:error", td, 1)
+		if r.tracking {
+			handlerkit.TrackTokens(r.userCtx, td, spent()) // tokens spent before the node failed
+		}
 		return "", fmt.Errorf("graph node %s: %w", n.Key, err)
 	}
 	u := handlerkit.ParseUsage(res.usage.Raw())

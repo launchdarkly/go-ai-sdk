@@ -17,7 +17,8 @@ handler packages they use.
 | `registry.go` | `Registry`, `Compose`, handler/tool resolution |
 | `lifecycle.go` | `InitClient` / `InitWithClient` / `GetClient` / `Shutdown`, OTel setup, sdk-info and helper-usage events |
 | `config.go` | `Config().Invoke/Stream`, handler selection, `InspectConfig`, variation reading |
-| `tracking.go` | Tracked execution, `$ld:ai:*` events, tool-call tracking wrapper, trajectory capture |
+| `tracking.go` | Tracked execution, `$ld:ai:*` events, tool-call tracking wrapper, trajectory capture, the call scope that carries a failed call's spent usage |
+| `errtype.go` | A failed span's `error.type` (provider classifiers, AWS error codes, dynamic type name), `http.response.status_code` and cancellation labels |
 | `judges.go` | Inline judges, `buildJudgeTasks`, `RunJudge`, judge handler selection |
 | `judgeeval.go` | Holds a judge's root span open to write `gen_ai.evaluation.result`; binds the graded run's `launchdarkly.judge.target.run.id` / `.config.key` / `.variation.key` (non-empty only) so `ConversationIDSpanProcessor` stamps them on every SDK span the judge starts |
 | `graph.go` | `ResolveGraph`, `GraphDefinition`, `Graph().Invoke/Stream`, handoff routing |
@@ -106,9 +107,45 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    too; without `ShadowEvents` a judge call gets zero `RunOptions`.
 4. Tracked execution: mint `TrackData`, wrap tools (trajectory recorder inside
    the `$ld:ai:tool_call` wrapper), inject `variables.ldContext` and `__ld`,
-   call the handler, track duration, success/error and tokens. A handler
-   panic is tracked as an error and re-raised; a panic from the stream
-   consumer's loop body is not tracked (it is abandonment).
+   call the handler, track duration, success/error and tokens. A `Config`
+   call or a graph node (`execArgs.failureRules`) gives the handler a `callScope` in its
+   `ctx`; the first `kitHandlerRun` started under it claims it and copies
+   every usage it accumulates there. A failed or cancelled call
+   (`trackFailure`) sends duration and `generation:error` once, then the
+   tokens it spent: the usage the handler returned with its error, else the
+   scope's. A stream whose consumer stops reading (breaks out, or panics in
+   its loop body) is tracked the same way; a consumer panic sets the scope's
+   `consumerPanicked` as it unwinds through `emit`, so the handler's
+   `EndOnPanic` ends its spans as `Abandon` does. With a handler that has no
+   `Stream`, `Invoke` has already finished and its spans ended OK when the
+   consumer stops, so only the events record the cancellation. A handler panic is tracked as an
+   error and re-raised. Judges run without a scope and keep the old rules:
+   no tokens on failure, and an abandoned stream tracks nothing. Native
+   graph runners (`claudeagents`, `openaiagents`, `langchainagents`) track
+   their own node events, so each node entry opens its run under
+   `handlerkit.WithCallScope` and, on failure, sends `spent()` with
+   `handlerkit.TrackTokens`. At graph level a cancel is a failure too: a
+   failed, cancelled or abandoned graph run sends
+   `$ld:ai:graph:invocation_failure` once, and its graph span ends ERROR with
+   `failureAttributes` (`handlerkit.FailureAttributes` in the native
+   runners). An abandoned `Graph(...).Stream` fails with
+   `errStreamAbandoned`, which `isCancelled` counts as a cancellation, and
+   keeps `launchdarkly.stream.abandoned`.
+   On every run but a judge's (`kitHandlerRun.labelled`: one that holds a
+   scope, or a handler called directly) the kit labels every span it ends
+   with an error: `error.type` `cancelled` and `launchdarkly.run.cancelled=true`
+   when `isCancelled` (the error wraps `context.Canceled` or
+   `context.DeadlineExceeded`, or the run's `ctx` is done), else `tool_error`
+   on a tool span and `errorType(err)` with `http.response.status_code`
+   (`errorStatusCode`) on the others; `Abandon` ends spans ERROR cancelled.
+   A direct call sends no events, since nothing tracks it. A judge's run
+   keeps the old rules: no `error.type` beyond `tool_error`, and `Abandon`
+   leaves the status UNSET.
+   `errtype.go` holds the naming: registered provider classifiers first,
+   then the Anthropic, OpenAI and Gemini SDK error types recognized by
+   package path through reflection (`providerErrors`, for calls an
+   application makes itself, with no wire package linked), then an
+   `ErrorCode()` (AWS), then the dynamic type name.
 5. Parse JSON output when `outputFormat` is set (best effort).
 6. Run judges inline, or build `JudgeTasks` when `SkipJudges`. A judge's own
    `outputFormat` is dropped (warned once at resolution; `RunJudge` also drops it

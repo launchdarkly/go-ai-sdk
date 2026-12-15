@@ -148,6 +148,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: "openai", Operation: operation, RequestModel: cfg.Model.Name,
 	}, req, p)
 	defer span.EndOnPanic()
+	onText = span.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	a := newAgent("assistant", p.System, cfg, req.ToolHandlers)
 	if onText == nil { // streaming ignores outputFormat

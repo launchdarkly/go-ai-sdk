@@ -212,7 +212,9 @@ func ParseArguments(raw string) (map[string]any, error) {
 
 // StreamTurn performs one streamed provider call, passing each text delta to
 // onText. stopped reports that onText returned false; the HTTP body is
-// released either way. Errors are not prefixed; callers wrap them.
+// released either way. Errors are not prefixed; callers wrap them. A
+// response.failed event returns the failed response with the error, so the
+// usage it reports is still counted.
 func StreamTurn(ctx context.Context, client *openai.Client, params responses.ResponseNewParams, onText func(string) bool) (resp *responses.Response, stopped bool, err error) {
 	s := client.Responses.NewStreaming(ctx, params)
 	defer s.Close()
@@ -228,7 +230,8 @@ func StreamTurn(ctx context.Context, client *openai.Client, params responses.Res
 			r := ev.Response
 			final = &r
 		case "response.failed":
-			return nil, false, fmt.Errorf("response failed: %s", ev.Response.Error.Message)
+			r := ev.Response
+			return &r, false, fmt.Errorf("response failed: %s", ev.Response.Error.Message)
 		case "error":
 			return nil, false, fmt.Errorf("%s %s", ev.Code, ev.Message)
 		}

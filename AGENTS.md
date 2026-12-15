@@ -59,7 +59,14 @@ propagate tool errors; open its span tree with `handlerkit.StartHandlerRun`; ret
 provider usage in a shape `handlerkit.ParseUsage` reads (cache buckets unfolded for
 Anthropic/Bedrock, cache-inclusive input for OpenAI/LangChain); and on
 streaming, yield `chunk` events then exactly one `done`, stopping cleanly when
-the consumer stops.
+the consumer stops, through a callback wrapped with `Run.Consumer` so a panic in
+the consumer's loop body ends the spans as an abandonment. On a failed or abandoned turn, add the usage the provider
+already reported (`Run.AddUsage(kitbase.Partial(...))`) before `Fail` or
+`Abandon`: on a `Config` call the kit run's usage is what a failed call reports
+as spent. A handler built without the kit returns `HandlerResult.Usage` with its
+error, or `Usage` on its stream's error item, instead. Wire packages register
+their provider's error classifier (`handlerkit.RegisterErrorClassifier`) so a
+failed span's `error.type` names the provider error the way TypeScript and Python do.
 
 ## NativeTool sentinel
 
@@ -232,8 +239,9 @@ provider's Tier 1 packages, their `internal/*wire` helper and `llms`.
 - **Prompt, completion and tool content is on spans by default**. Set the handler's `CaptureContent: aiserver.CaptureOff`, or `aiserver.Configure` before the first call, to keep it off spans. Model, usage and status are written either way.
 - **Pass the request `ctx`.** Spans, the conversation id and cancellation follow
   it; `context.Background()` detaches the call from the caller's trace.
-- **Breaking out of a `Config(...).Stream` loop abandons the run**: no success or error is
-  tracked. Drain to the `done` event if you need the metrics.
+- **Breaking out of a `Config(...).Stream` loop cancels the run**: it is tracked as a
+  failure (`$ld:ai:generation:error`, duration and the tokens spent so far), and the spans
+  end ERROR with `error.type` `cancelled`. Drain to the `done` event for a success.
 - **One disabled node disables the whole graph** (`ErrGraphDisabled`).
 
 ## Commit and PR titles

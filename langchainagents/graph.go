@@ -131,6 +131,7 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 	response, err := r.run(spanCtx, input, co.History)
 	r.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		r.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
@@ -290,7 +291,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: r.variables}, aiserver.ModeAgent).System
 		// A node opens no root span: its spans nest under the graph span, and
 		// its $ld:ai:graph:node event names it.
-		span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
+		scoped, spent := handlerkit.WithCallScope(ctx) // the node's spans label its failure; spent is what it cost
+		span := handlerkit.StartHandlerRun(scoped, kitbase.HandlerSpanOptions{
 			Tracer: PackageName, System: langchainwire.GenAISystem, ProviderName: langchainwire.SpanProviderName(cfg), Operation: operation,
 			RequestModel: cfg.Model.Name, NoRoot: true,
 		}, aiserver.HandlerRequest{}, promptOf(system, in))
@@ -309,6 +311,7 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			span.Fail(err)
 			if r.tracking {
 				aiserver.Track("$ld:ai:generation:error", r.userCtx, td, 1)
+				handlerkit.TrackTokens(r.userCtx, td, spent()) // tokens spent before the node failed
 			}
 			r.handoff(n, "$ld:ai:graph:handoff_failure")
 			return r.fail(err)

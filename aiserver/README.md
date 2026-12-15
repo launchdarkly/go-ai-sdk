@@ -77,11 +77,49 @@ for ev, err := range cfg.Stream(ctx, "Hello", userCtx) {
 }
 ```
 
-Breaking out of the loop abandons the stream: spans are marked
-`launchdarkly.stream.abandoned` and neither a success nor an error is tracked.
-A handler that panics is tracked as a generation error (and a graph run as a
-failure) before the panic continues to your code; a panic in your own loop
-body counts as abandonment.
+Breaking out of the loop, or panicking in its body, stops the stream, and the
+call counts as cancelled: it is tracked as a failure (below), and its spans are
+marked `launchdarkly.stream.abandoned` as well. Drain to the `done` event for a
+success. A handler that panics is tracked as a generation error (and a graph
+run as a failure) before the panic continues to your code.
+
+### Failed and cancelled calls
+
+A call that fails, or that you cancel (its `ctx` is cancelled or its deadline
+passes during `Invoke` or `Stream`, or you stop reading a stream), sends
+`$ld:ai:generation:error` and `$ld:ai:duration:total` once each, plus the
+`$ld:ai:tokens:*` events for the tokens it had already spent: a stream that
+reported usage and then failed, or an agent run whose first model turn
+succeeded and whose second failed. A failure before any usage sends no token
+events. The error still returns to you unchanged. A shadow follows the same
+rules on its `$ld:ai-shadow:*` events, and so does every graph node, in
+`Graph(...)` and in the native runners (`ToClaudeAgents`, `ToOpenAIAgents`,
+`ToLangGraph`); judges do not. A graph run that fails, or that you cancel
+(its `ctx` is cancelled or passes its deadline, or you stop reading a
+`Graph(...).Stream`), sends `$ld:ai:graph:invocation_failure` once under the
+graph's run id, and the `launchdarkly.graph` span ends ERROR with
+`error.type` (`cancelled` and `launchdarkly.run.cancelled = true` for a
+cancellation; an abandoned stream also keeps
+`launchdarkly.stream.abandoned = true`). The node you stopped reports its own
+cancelled failure too.
+
+The root span ends ERROR and carries the usage spent so far. A cancelled call
+has `error.type` `cancelled` and `launchdarkly.run.cancelled=true`; any other
+failure has `error.type` set to the error's type, and
+`http.response.status_code` when the error carries one. Anthropic and OpenAI
+API errors are named like the TypeScript and Python SDKs name them
+(`RateLimitError` for a 429, `BadRequestError` for a 400, and so on), Gemini
+API errors `ApiError`, AWS errors by their error code (`ThrottlingException`),
+and any other error by its Go type name without package or pointer
+(`errorString` for `errors.New`, seen through `fmt.Errorf` wrapping).
+
+A handler you call directly, outside `Config`, ends its spans the same way
+when it fails or is cancelled, or when you stop reading its stream
+(`launchdarkly.stream.abandoned = true` too), and sends no events.
+
+A handler you build with `CreateHandler` reports the tokens a failed call spent
+by returning `HandlerResult.Usage` with its error, or, from `Stream`, by putting
+`Usage` on the item that carries the error.
 
 ### Multi-agent graph
 
@@ -268,7 +306,7 @@ result, err := aiserver.RunShadow(ctx, <-queue, handlers) // shadow failures are
 
 | Option | Meaning |
 | --- | --- |
-| `ShadowTimeout` | How long each shadow's handler may run before it is tracked as an error with `Error: "timeout"`. Zero means 30 seconds; a negative value makes `Invoke` and `Stream` return an error. |
+| `ShadowTimeout` | How long each shadow's handler may run before it is tracked as an error with `Error: "timeout"`. The handler then gets up to a second to return, so the tokens it had spent are sent as `$ld:ai-shadow:tokens:*`. Zero means 30 seconds; a negative value makes `Invoke` and `Stream` return an error. |
 | `SkipShadows` | Run shadows yourself. `Invoke` returns a `ShadowTask` per sampled shadow in `ProviderResponse.ShadowTasks`, and `Stream` puts them on its done event's `ShadowTasks`; both are empty when no shadow was sampled, and nothing runs in the background. A `ShadowTask` survives `encoding/json`, including unmodeled variation fields, and carries the caller's conversation id. |
 
 `RunShadow` runs and tracks one task under exactly the task's conversation id, then runs the

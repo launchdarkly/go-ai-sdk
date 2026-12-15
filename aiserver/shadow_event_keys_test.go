@@ -98,6 +98,8 @@ func TestShadowEventKeys(t *testing.T) {
 	}{
 		{"success", func(*stub) {}, func(*stub) {}},
 		{"handler failure", failed, failed},
+		// A shadow handler that returns usage as it stops at its timeout
+		// spent those tokens, as a failed handler that returns usage does.
 		{"timeout", func(s *stub) { s.delay = time.Second }, failed},
 	} {
 		for _, deferred := range []bool{false, true} {

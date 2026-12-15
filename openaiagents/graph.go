@@ -145,6 +145,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	}
 	n.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		n.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
@@ -188,7 +189,8 @@ type segment struct {
 	start time.Time
 	usage kitbase.SpanUsage
 	model string
-	text  string // the last turn's text
+	text  string                     // the last turn's text
+	spent func() aiserver.TokenUsage // what the node run reported, for a failed entry's token events
 }
 
 func (n *nativeRun) graphEvent(event string, extra map[string]any, metric float64) {
@@ -241,11 +243,12 @@ func (n *nativeRun) agentStart(a *agent) {
 	if n.from == nil {
 		p.Turns = n.rootTurns // a handoff target continues the conversation through previous_response_id
 	}
-	span := handlerkit.StartHandlerRun(n.ctx, kitbase.HandlerSpanOptions{
+	scoped, spent := handlerkit.WithCallScope(n.ctx) // the node's spans label its failure; spent is what it cost
+	span := handlerkit.StartHandlerRun(scoped, kitbase.HandlerSpanOptions{
 		Tracer: PackageName, System: "openai", Operation: operation, RequestModel: a.model, NoRoot: true,
 	}, aiserver.HandlerRequest{}, p) // a node's spans nest under the graph span; its $ld:ai:graph:node event names it
 	n.runner.span = span
-	n.seg = &segment{a: a, from: n.from, td: td, span: span, start: time.Now()}
+	n.seg = &segment{a: a, from: n.from, td: td, span: span, start: time.Now(), spent: spent}
 }
 
 // endSegment ends the active node run: its span, its per-node events, and
@@ -262,6 +265,9 @@ func (n *nativeRun) endSegment(err error, output string) {
 	if err != nil {
 		s.span.Fail(err)
 		n.nodeEvent("$ld:ai:generation:error", td, 1)
+		if n.tracking {
+			handlerkit.TrackTokens(n.userCtx, td, s.spent()) // tokens spent before the node failed
+		}
 		handoff = "$ld:ai:graph:handoff_failure"
 	} else {
 		s.span.Finish(s.model, output)

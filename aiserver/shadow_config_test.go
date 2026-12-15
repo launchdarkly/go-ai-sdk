@@ -591,8 +591,11 @@ func TestTimeoutIsTrackedOnce(t *testing.T) {
 	res := runShadow(t, context.Background(), task, p.handlers())
 	time.Sleep(50 * time.Millisecond)
 	ev := f.events(true)
+	// The stub returns its usage as it stops at the deadline, so the tokens
+	// it spent are sent beside the one error and duration.
 	if res.Error != "timeout" || len(eventsNamed(ev, "$ld:ai-shadow:duration:total")) != 1 ||
-		len(eventsNamed(ev, "$ld:ai-shadow:generation:error")) != 1 || len(ev) != 2 {
+		len(eventsNamed(ev, "$ld:ai-shadow:generation:error")) != 1 ||
+		len(eventsNamed(ev, "$ld:ai-shadow:tokens:total")) != 1 || len(ev) != 5 {
 		t.Fatalf("result %+v, events %v", res, ev)
 	}
 }

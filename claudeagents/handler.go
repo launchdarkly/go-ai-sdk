@@ -299,6 +299,7 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 		Tracer: PackageName, Name: SpanName, System: "anthropic", Operation: "invoke_agent", RequestModel: model, NoRoot: graphNode,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	ts, err := buildTools(req.Config, req.ToolHandlers, extra, a.workDir)
 	if err != nil {
@@ -338,6 +339,11 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 			msg, stopped, terr = a.turn(r.Context(), params, q.reqOpts, onText)
 		}
 		res.usage.Add(msg.Usage)
+		if stopped || terr != nil {
+			// A stream reports input usage when it starts, so a turn that fails
+			// or is abandoned part way has already spent tokens.
+			r.AddUsage(kitbase.Partial(anthropicwire.SpanUsage(msg.Usage)))
+		}
 		if stopped {
 			r.Abandon()
 			res.abandoned = true
