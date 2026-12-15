@@ -1,4 +1,4 @@
-package shadowrequests
+package aiserver_test
 
 import (
 	"context"
@@ -114,14 +114,14 @@ func TestShadowEventKeys(t *testing.T) {
 				f := installJudged(t, 1, true)
 				j := newJudged()
 				o.set(j.b)
-				opts := ShadowOptions{Timeout: 50 * time.Millisecond}
+				const timeout = 50 * time.Millisecond
 				if deferred {
-					res := RunShadow(context.Background(), judgedTask(t, mustShadow(t, j.handlers(), opts)), j.handlers())
+					res := runShadow(t, context.Background(), judgedTask(t, j.handlers(), timeout), j.handlers())
 					if (res.Error == "") != (o.name == "success") {
 						t.Fatalf("error %q", res.Error)
 					}
 				} else {
-					invokeAndWait(t, mustShadow(t, j.handlers(), opts))
+					invokeAndWait(t, config(j.handlers(), timeout))
 				}
 				time.Sleep(20 * time.Millisecond) // a timed-out handler's late result must track nothing
 
@@ -142,9 +142,9 @@ func TestShadowEventKeys(t *testing.T) {
 						t.Errorf("served key %s is under %s", k, bridge.ShadowEventPrefix)
 					}
 				}
-				wantUsage := []string{"experimental.shadowConfig"}
+				wantUsage := []string{"client.config.invoke"}
 				if deferred {
-					wantUsage = append(wantUsage, "experimental.runShadow")
+					wantUsage = append(wantUsage, "client.runShadow")
 				}
 				if !slices.Equal(usage, wantUsage) {
 					t.Errorf("usage %v, want exactly %v on %s", usage, wantUsage, usageEvent)
@@ -183,14 +183,13 @@ func TestShadowJudgeCallEventsCarryTheShadowFields(t *testing.T) {
 		t.Run(map[bool]string{false: "background", true: "RunShadow"}[deferred], func(t *testing.T) {
 			f := installJudged(t, 1, true)
 			j := newJudged()
-			var tasks []ShadowTask
-			opts := ShadowOptions{}
+			s := config(j.handlers(), 0)
 			if deferred {
-				opts.OnTask = func(task ShadowTask) { tasks = append(tasks, task) }
+				s = deferredConfig(j.handlers(), 0)
 			}
-			resp := invokeAndWait(t, mustShadow(t, j.handlers(), opts))
-			for _, task := range tasks {
-				RunShadow(context.Background(), task, j.handlers())
+			resp := invokeAndWait(t, s)
+			for _, task := range resp.ShadowTasks {
+				runShadow(t, context.Background(), task, j.handlers())
 			}
 			servedRunID := resp.TrackData.RunID
 			shadowJudgeRunID := j.judge.judgeRunID(t, "shadow")
@@ -281,7 +280,7 @@ func TestShadowJudgeMetricKeyMapping(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			f := installJudged(t, 1, true)
 			f.values["quality"].(map[string]any)["evaluationMetricKey"] = tc.key
-			invokeAndWait(t, mustShadow(t, newJudged().handlers(), ShadowOptions{}))
+			invokeAndWait(t, aiserver.Config(aiserver.ConfigArgs{Key: "cfg", Handlers: newJudged().handlers()}))
 			var shadow, served int
 			for _, e := range f.metrics(tc.shadow) {
 				if e.data["isShadow"] == true {

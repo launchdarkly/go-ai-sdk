@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
@@ -21,6 +22,14 @@ type ConfigArgs struct {
 	ToolHandlers map[string]ToolHandler
 	Registry     *Registry
 	SkipJudges   bool
+	// SkipShadows returns the sampled shadow requests, for RunShadow,
+	// instead of running them in the background: Invoke returns them in
+	// ProviderResponse.ShadowTasks and Stream on its done event's
+	// ShadowTasks, empty when no shadow was sampled.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes Invoke and Stream return an error.
+	ShadowTimeout time.Duration
 }
 
 // AIConfig is the value Config returns.
@@ -148,10 +157,14 @@ type resolved struct {
 	tools    map[string]ToolHandler
 }
 
-func (c *AIConfig) resolve(ctx context.Context, userCtx ldcontext.Context) (resolved, error) {
+func (c *AIConfig) resolve(ctx context.Context, userCtx ldcontext.Context, shadows *shadowEval) (resolved, error) {
 	handlers := resolveHandlers(c.args.Registry, c.args.Handlers)
 	tools := resolveTools(c.args.Registry, c.args.ToolHandlers)
-	cfg, meta, value, err := extractVariation(ctx, c.args.Key, userCtx, c.opts.Variation, c.opts.ExistingClient)
+	variation := c.opts.Variation
+	if shadows != nil {
+		variation = shadows.variation
+	}
+	cfg, meta, value, err := extractVariation(ctx, c.args.Key, userCtx, variation, c.opts.ExistingClient)
 	if err != nil {
 		return resolved{}, err
 	}
@@ -198,14 +211,32 @@ func (c *AIConfig) judgeRun() bridge.RunOptions {
 	return bridge.RunOptions{TrackData: c.opts.TrackData, ShadowEvents: true}
 }
 
-// Invoke runs the config once. variables and history may be nil.
+// newShadowEval returns the evaluation record a run's shadows are selected
+// from, or nil when the run evaluates its flag its own way (a shadow's own
+// run, for one), which runs no shadows.
+func (c *AIConfig) newShadowEval() *shadowEval {
+	if c.opts.Variation != nil {
+		return nil
+	}
+	return &shadowEval{}
+}
+
+// Invoke runs the config once. variables and history may be nil. Once the
+// served call and its judges succeed, each sampled shadow request of the
+// matched rule or fallthrough runs in the background, or is returned in
+// ProviderResponse.ShadowTasks with SkipShadows.
 func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) (ProviderResponse, error) {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
 	if !c.opts.NoUsage {
 		reportUsage("client.config.invoke", "", "")
 	}
-	r, err := c.resolve(ctx, userCtx)
+	timeout, err := c.shadowTimeout()
+	if err != nil {
+		return ProviderResponse{}, err
+	}
+	shadows := c.newShadowEval()
+	r, err := c.resolve(ctx, userCtx, shadows)
 	if err != nil {
 		return ProviderResponse{}, err
 	}
@@ -226,11 +257,26 @@ func (c *AIConfig) Invoke(ctx context.Context, userInput string, userCtx ldconte
 	} else {
 		resp.JudgeResults, err = runJudges(ctx, ja)
 	}
-	return resp, err
+	if err != nil {
+		return resp, err
+	}
+	if shadows != nil {
+		tasks := c.shadowTasks(ctx, shadows, servedRun{userInput: userInput, userCtx: userCtx, call: co,
+			runID: res.TrackData.RunID, variation: r.meta.VariationKey, handlers: r.handlers, timeout: timeout})
+		if c.args.SkipShadows {
+			resp.ShadowTasks = append([]ShadowTask{}, tasks...)
+		} else {
+			startShadows(ctx, tasks, r.handlers)
+		}
+	}
+	return resp, nil
 }
 
 // Stream yields chunk events then one done event. Usage is reported and the
-// ctx (conversation id, parent span) is captured when Stream is called.
+// ctx (conversation id, parent span) is captured when Stream is called. Once
+// the served call and its judges succeed, its shadow requests start in the
+// background before the done event is yielded, or are on the done event's
+// ShadowTasks with SkipShadows.
 func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldcontext.Context, opts ...CallOption) iter.Seq2[StreamEvent, error] {
 	co := NewCallOptions(opts...)
 	variables, history := co.Variables, co.History
@@ -238,7 +284,13 @@ func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldconte
 		reportUsage("client.config.stream", "", "")
 	}
 	return func(yield func(StreamEvent, error) bool) {
-		r, err := c.resolve(ctx, userCtx)
+		timeout, err := c.shadowTimeout()
+		if err != nil {
+			yield(StreamEvent{}, err)
+			return
+		}
+		shadows := c.newShadowEval()
+		r, err := c.resolve(ctx, userCtx, shadows)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -267,6 +319,15 @@ func (c *AIConfig) Stream(ctx context.Context, userInput string, userCtx ldconte
 			}
 			if len(jr) > 0 {
 				out.JudgeResults = jr
+			}
+		}
+		if shadows != nil {
+			tasks := c.shadowTasks(ctx, shadows, servedRun{userInput: userInput, userCtx: userCtx, call: co,
+				runID: done.td.RunID, variation: r.meta.VariationKey, handlers: r.handlers, timeout: timeout})
+			if c.args.SkipShadows {
+				out.ShadowTasks = append([]ShadowTask{}, tasks...)
+			} else {
+				startShadows(ctx, tasks, r.handlers)
 			}
 		}
 		yield(out, nil)

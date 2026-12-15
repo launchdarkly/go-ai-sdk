@@ -16,7 +16,7 @@ Requires Go 1.26.
 | Package | Tier | What it does |
 |---|---|---|
 | [`aiserver`](aiserver) | 0 | Core client: `Config`, `Graph`, `ResolveGraph`, `InspectConfig`, registry, lifecycle, judges, telemetry |
-| [`experimental/shadowrequests`](experimental/shadowrequests) | 0 | Experimental: shadow requests |
+| [`experimental/shadowrequests`](experimental/shadowrequests) | 0 | Deprecated: wrappers over the core shadow requests in `aiserver` |
 | [`skills`](skills) | 1 | Agent Skills: skill references on AI Configs, verified content, materialization to disk, delivery store, watcher |
 | [`evaluations`](evaluations) | 1 | Evaluations from Code: run a dataset through a handler, score it with judges and scorers, gate CI on the verdict |
 | [`claudemessages`](claudemessages) | 1 | Anthropic Messages API handler — `{Anthropic, messages}` |
@@ -39,11 +39,7 @@ package README lists what its Go version does differently.
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-These features are experimental. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
-
-| Feature | What it does | Import from | Changelog scope |
-| --- | --- | --- | --- |
-| [Shadow requests](experimental/shadowrequests/README.md) | Run another AI Config variation in the background on the same input and report it as its own metrics, without changing the response. | `github.com/launchdarkly/go-ai-sdk/experimental/shadowrequests` | `shadow-requests` |
+This SDK has no experimental features.
 <!-- experimental-features:end -->
 
 ## Quick start

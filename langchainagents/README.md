@@ -137,6 +137,8 @@ func ToLangGraph(def *aiserver.GraphDefinition, opts *NativeGraphOptions) (*Lang
 func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.CallOption) (aiserver.GraphResponse, error)
 ```
 
+`LangChainAgents` runs the config's sampled shadow requests in the background, each bounded by `ShadowTimeout` (zero means 30 seconds; a negative value is an error). It passes only its own handler, which serves every provider in agent mode, so a shadow in messages mode runs only if `Registry` has a handler for it, and is otherwise skipped with a debug log.
+
 Errors for `errors.Is`: `ErrRecursionLimit` (more than 25 node executions in one run, LangGraph's
 default), `ErrNoToolHandler`, `ErrEmptyResponse`, `ErrNoRoot`, `ErrNilGraph`,
 `ErrNodeName` (a node key that, with characters outside `[a-zA-Z0-9_-]` replaced by `_`, is

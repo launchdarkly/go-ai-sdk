@@ -1,5 +1,5 @@
 // Package aiserver is the core LaunchDarkly AI SDK client for Go: AI Config
-// resolution, provider-handler routing, tracking, and judges.
+// resolution, provider-handler routing, tracking, judges, and shadow requests.
 package aiserver
 
 import (
@@ -267,6 +267,9 @@ type ProviderResponse struct {
 	TrackData    TrackData              `json:"trackData"`
 	JudgeResults map[string]JudgeResult `json:"judgeResults,omitempty"` // nil when judges were skipped
 	JudgeTasks   []JudgeTask            `json:"judgeTasks,omitempty"`   // non-nil only when SkipJudges
+	// ShadowTasks are the sampled shadow requests, for RunShadow. Non-nil
+	// only when SkipShadows; nothing ran them.
+	ShadowTasks []ShadowTask `json:"shadowTasks,omitempty"`
 }
 
 // JudgeTask is a serialisable deferred judge.
@@ -295,6 +298,9 @@ type StreamEvent struct {
 	Response     string                 `json:"response,omitempty"`
 	Usage        TokenUsage             `json:"usage"`
 	JudgeResults map[string]JudgeResult `json:"judgeResults,omitempty"`
+	// ShadowTasks are the sampled shadow requests on the done event, for
+	// RunShadow. Non-nil only when SkipShadows; nothing ran them.
+	ShadowTasks []ShadowTask `json:"shadowTasks,omitempty"`
 }
 
 // EventType names a stream event. String constants still compare with it, so
