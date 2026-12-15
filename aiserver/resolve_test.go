@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -889,6 +890,41 @@ func TestResolvedPromptShadows(t *testing.T) {
 			t.Errorf("RunShadow = %+v, %v", res, err)
 		}
 	})
+	t.Run("history is the resolved prompt's non-system messages", func(t *testing.T) {
+		withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
+		b := &shadowStub{out: "shadow"}
+		var tasks []ShadowTask
+		args := codeArgs()
+		args.Prompt = Prompt{Messages: []Message{
+			{Role: "system", Text: "You are brief."},
+			{Role: "user", Text: "earlier question"},
+			{Role: "assistant", Text: "earlier answer"},
+		}}
+		args.Handlers = []*ProviderHandler{b.handler("Anthropic")}
+		want := []Message{{Role: "user", Text: "earlier question"}, {Role: "assistant", Text: "earlier answer"}}
+		same := func(got []Message) bool {
+			return slices.EqualFunc(got, want, func(x, y Message) bool { return x.Role == y.Role && x.Text == y.Text })
+		}
+
+		rp, _ := ResolvePrompt(bg, args)
+		_, _ = rp.Track(bg, "the question", okCall("served"))
+		backgroundRunning.Wait()
+		if b.count() != 1 || !same(b.calls[0].History) || b.calls[0].UserInput != "the question" {
+			t.Fatalf("background shadow: %d runs, history %+v", b.count(), b.calls)
+		}
+
+		args.SkipShadows = true
+		args.OnShadowTask = func(task ShadowTask) { tasks = append(tasks, task) }
+		rp, _ = ResolvePrompt(bg, args)
+		_, _ = rp.Track(bg, "the question", okCall("served"))
+		if len(tasks) != 1 || !same(tasks[0].History) || tasks[0].UserInput != "the question" {
+			t.Fatalf("task history %+v", tasks)
+		}
+		rp.Prompt.Messages[1].Text = "changed after Track"
+		if !same(tasks[0].History) {
+			t.Error("the task's history shares the prompt's messages")
+		}
+	})
 	t.Run("a task callback that panics is logged", func(t *testing.T) {
 		withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
 		logs := recordLogs(t)
@@ -1224,5 +1260,84 @@ func TestResolvePromptContentThatCannotBeConvertedFallsBack(t *testing.T) {
 				t.Errorf("warned %d times, want once", n)
 			}
 		})
+	}
+}
+
+// A linked run whose code names a model and provider other than the
+// variation's records the code's on its events, as on its span: the call
+// ran the code's model. The variation's model config key is left off.
+func TestResolvedPromptLinkedRunTracksTheCodesModel(t *testing.T) {
+	v := linkedVariation(nil)
+	v["_ldMeta"].(map[string]any)["modelKey"] = "gpt-code-config"
+	d := withResolveFake(t, map[string]any{"cfg": v})
+	exp := withStampedSpans(t)
+	args := codeArgs()
+	args.Model, args.Provider = "claude-mine", "Anthropic"
+	rp, _ := ResolvePrompt(bg, args)
+	if rp.Source != ResolvedSourceLinked {
+		t.Fatalf("source %s, want linked", rp.Source)
+	}
+	if _, err := rp.Track(bg, "hi", okCall(anthropicResponse())); err != nil {
+		t.Fatal(err)
+	}
+	events := aiEvents(d.fakeLD)
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+	for _, e := range events {
+		if e.Data["modelName"] != "claude-mine" || e.Data["providerName"] != "Anthropic" {
+			t.Errorf("%s model %v provider %v, want the code's claude-mine and Anthropic", e.Event, e.Data["modelName"], e.Data["providerName"])
+		}
+		if _, has := e.Data["modelKey"]; has {
+			t.Errorf("%s carries the variation's modelKey %v", e.Event, e.Data["modelKey"])
+		}
+		if e.Data["variationKey"] != "code" {
+			t.Errorf("%s variation %v, want the linked one", e.Event, e.Data["variationKey"])
+		}
+	}
+	for _, s := range exp.GetSpans() {
+		if s.Name == "invoke_agent" && spanAttr(s, "gen_ai.request.model") != "claude-mine" {
+			t.Errorf("root request model %q, want claude-mine", spanAttr(s, "gen_ai.request.model"))
+		}
+	}
+}
+
+// Track records the whole run before it starts the run's judges: a judge
+// handler always finds its run's generation, duration and token events
+// already tracked.
+func TestResolvedPromptJudgesStartAfterTheRunIsRecorded(t *testing.T) {
+	d := withResolveFake(t, judgedVariations())
+	var mu sync.Mutex
+	var missing []string
+	judged := 0
+	judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		judged++
+		// The nth judge to start needs n of each of the served runs' events.
+		for _, ev := range []string{"$ld:ai:generation:success", "$ld:ai:duration:total", "$ld:ai:tokens:total"} {
+			n := 0
+			for _, e := range d.events(ev) {
+				if e.Data["configKey"] == "cfg" {
+					n++
+				}
+			}
+			if n < judged {
+				missing = append(missing, ev)
+			}
+		}
+		return HandlerResult{Output: `{"score":0.8,"reasoning":"good"}`}, nil
+	}, nil, CaptureDefault)
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{judge}
+	rp, _ := ResolvePrompt(bg, args)
+	for range 50 {
+		_, _ = rp.Track(bg, "the question", okCall(anthropicResponse()))
+	}
+	backgroundRunning.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if judged != 50 || len(missing) != 0 {
+		t.Errorf("judged %d of 50 runs; a judge ran before the run recorded %v", judged, missing)
 	}
 }

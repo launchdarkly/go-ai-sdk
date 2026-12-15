@@ -325,7 +325,12 @@ message.
 run is one `Track` call with its own `runId`: `$ld:ai:generation:success` or
 `:error`, `$ld:ai:duration:total` and `$ld:ai:tokens:*` (when reported), and an
 `invoke_agent` root span with one `chat` span, the `feature_flag` event and
-the `launchdarkly.*` attributes, under the span in `ctx`. When the linked
+the `launchdarkly.*` attributes, under the span in `ctx`. The events and
+spans name the model and provider the call used: on a linked run, the code's
+`Model` and `Provider`, even when the variation names others. The run's
+judges and shadows start only after `Track` has recorded it. A shadow gets
+the `Track` input, and the resolved prompt's non-system messages as its
+history. When the linked
 variation's prompt or model differs from the code's, the root also carries
 `launchdarkly.code.drift = true`. Output text and usage are read from OpenAI
 Chat Completions and Responses, Anthropic Messages, Bedrock Converse and

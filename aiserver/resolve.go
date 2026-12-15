@@ -357,7 +357,8 @@ func copyPrompt(p Prompt) Prompt {
 
 // Track runs call, the application's own provider call, and returns its
 // response and error unchanged. On a tracked ResolvedPrompt it records the
-// call as one AI run under the served variation: an invoke_agent root span
+// call as one AI run under the served variation, with the model and provider
+// the call used (on a linked run, the code's): an invoke_agent root span
 // with one chat span, $ld:ai:generation:success or :error, $ld:ai:duration:total
 // and, when the response reports them, $ld:ai:tokens:*, all with one new
 // runId. input is the user's input for the call ("" when there is none); it
@@ -369,7 +370,9 @@ func copyPrompt(p Prompt) Prompt {
 //
 // After a successful call the served variation's judges run in the
 // background (or go to OnJudgeTask with SkipJudges), then its sampled shadow
-// requests run (or go to OnShadowTask with SkipShadows). Shadows need
+// requests run (or go to OnShadowTask with SkipShadows), with input and, as
+// history, the resolved Prompt's non-system messages. Both start only once
+// Track has recorded the run, just before it returns. Shadows need
 // Handlers and a non-empty input. Shutdown cancels background work.
 //
 // A call that returns an error is a failed run: $ld:ai:generation:error and
@@ -440,15 +443,27 @@ func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, 
 	if r.drift {
 		spanAttrs = []attribute.KeyValue{attribute.Bool(codeDriftAttribute, true)}
 	}
+	// The run's events name the model and provider the call used: on a linked
+	// run that is the code's, which may differ from the variation's. The
+	// variation's model config key and version then name a model that did not
+	// run, so they are left off.
+	cfg, meta := r.cfg, r.meta
+	if model != cfg.Model.Name {
+		meta.ModelKey, meta.ModelVersion = "", nil
+	}
+	cfg.Model.Name, cfg.Provider.Name = model, provider
 	res, err := executeAndTrack(ctx, execArgs{
-		configKey: r.args.Key, config: r.cfg, meta: r.meta, value: r.value, userCtx: r.args.Context, handler: h,
+		configKey: r.args.Key, config: cfg, meta: meta, value: r.value, userCtx: r.args.Context, handler: h,
 		userInput: input, variables: r.args.Variables, run: bridge.RunOptions{SpanAttributes: spanAttrs},
 		failureRules: true, // a Track call follows the Config rules for failures and cancellation
 	})
 	if err != nil {
 		return resp, callErr
 	}
-	r.afterRun(ctx, input, read, res.TrackData)
+	// executeAndTrack has recorded the whole run (generation, duration,
+	// tokens and the spans), so the judges and shadows start only now, as the
+	// last step before Track returns, and never see the run unrecorded.
+	r.afterRun(ctx, input, promptHistory(p.Prompt), read, res.TrackData)
 	return resp, nil
 }
 
@@ -474,9 +489,22 @@ func spanPrompt(p Prompt, input string) (string, []Message) {
 	return strings.Join(system, "\n"), turns
 }
 
+// promptHistory is the prompt form's history: the resolved prompt's
+// non-system messages, as the shadows' history. An instruction string has
+// none.
+func promptHistory(p Prompt) []Message {
+	var out []Message
+	for _, m := range p.Messages {
+		if m.Role != "system" {
+			out = append(out, m)
+		}
+	}
+	return copyHistory(out)
+}
+
 // afterRun schedules a successful run's judges and then its shadows. It
-// never fails the run.
-func (r *promptRun) afterRun(ctx context.Context, input string, read responseRead, td TrackData) {
+// never fails the run. history goes to the shadows.
+func (r *promptRun) afterRun(ctx context.Context, input string, history []Message, read responseRead, td TrackData) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			sdkLogger().Warn("Skipping the code-defined run's judges and shadows: they could not be scheduled", "configKey", r.args.Key, "panic", rec)
@@ -496,20 +524,21 @@ func (r *promptRun) afterRun(ctx context.Context, input string, read responseRea
 				r.handOff("judge", func() { r.args.OnJudgeTask(t) })
 			}
 		}
-		r.dispatchShadows(ctx, input, td)
+		r.dispatchShadows(ctx, input, history, td)
 		return
 	}
 	goBackground(ctx, func(ctx context.Context) {
 		_, _ = runJudges(ctx, ja)
 		if ctx.Err() == nil {
-			r.dispatchShadows(ctx, input, td)
+			r.dispatchShadows(ctx, input, history, td)
 		}
 	})
 }
 
 // dispatchShadows selects the run's sampled shadows and runs them in the
-// background, or hands them to OnShadowTask.
-func (r *promptRun) dispatchShadows(ctx context.Context, input string, td TrackData) {
+// background, or hands them to OnShadowTask. Each gets the Track input and
+// the resolved prompt's non-system messages as its history.
+func (r *promptRun) dispatchShadows(ctx context.Context, input string, history []Message, td TrackData) {
 	if r.shadows == nil || r.shadows.shadows == nil {
 		return
 	}
@@ -521,7 +550,7 @@ func (r *promptRun) dispatchShadows(ctx context.Context, input string, td TrackD
 	}
 	cfg := &AIConfig{args: ConfigArgs{Key: r.args.Key, Handlers: r.args.Handlers}}
 	tasks := cfg.shadowTasks(ctx, r.shadows, servedRun{
-		userInput: input, userCtx: r.args.Context, call: CallOptions{Variables: r.args.Variables},
+		userInput: input, userCtx: r.args.Context, call: CallOptions{Variables: r.args.Variables, History: history},
 		runID: td.RunID, variation: r.meta.VariationKey, handlers: r.args.Handlers, timeout: r.timeout,
 	})
 	if !r.args.SkipShadows {
