@@ -124,10 +124,13 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    graph runners (`claudeagents`, `openaiagents`, `langchainagents`) track
    their own node events, so each node entry opens its run under
    `handlerkit.WithCallScope` and, on failure, sends `spent()` with
-   `handlerkit.TrackTokens`. Graph-level events are unchanged: a failed run
-   sends `$ld:ai:graph:invocation_failure` and an abandoned one neither
-   outcome; the graph span of a failed run carries `error.type` too
-   (`handlerkit.FailureAttributes`).
+   `handlerkit.TrackTokens`. At graph level a cancel is a failure too: a
+   failed, cancelled or abandoned graph run sends
+   `$ld:ai:graph:invocation_failure` once, and its graph span ends ERROR with
+   `failureAttributes` (`handlerkit.FailureAttributes` in the native
+   runners). An abandoned `Graph(...).Stream` fails with
+   `errStreamAbandoned`, which `isCancelled` counts as a cancellation, and
+   keeps `launchdarkly.stream.abandoned`.
    On a run that holds a scope the kit labels every span it ends with an
    error: `error.type` `cancelled` and `launchdarkly.run.cancelled=true`
    when `isCancelled` (the error wraps `context.Canceled` or

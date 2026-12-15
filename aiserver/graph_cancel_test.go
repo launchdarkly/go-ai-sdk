@@ -34,9 +34,31 @@ func graphAttrs(t *testing.T, exp *tracetest.InMemoryExporter) (codes.Code, stri
 // A graph node follows the Config rules: a node the caller stops reading,
 // a cancelled node, and a node that fails after reporting usage each send
 // the node's generation:error, duration and spent tokens, with its spans
-// labelled. Graph-level events are unchanged: a failed run reports
-// invocation_failure, an abandoned one neither outcome.
+// labelled. At graph level each is a failed run: invocation_failure once,
+// and a cancelled or abandoned run's graph span labelled cancelled.
 func TestGraphNodeFailureRules(t *testing.T) {
+	t.Run("deadline exceeded", func(t *testing.T) {
+		f := withFake(t, oneNode())
+		exp := withSpans(t)
+		ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
+		defer cancel()
+		h := kitTestHandler(ModeAgent, firstTurn, kitStep{wait: true})
+		var gotErr error
+		for _, err := range Graph("g", GraphOptions{Handlers: []*ProviderHandler{h}}).Stream(ctx, "q", userCtx) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		if !errors.Is(gotErr, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", gotErr)
+		}
+		if fail, ok := graphOutcomes(f); fail != 1 || ok != 0 {
+			t.Errorf("graph outcomes failure=%d success=%d, want one failure", fail, ok)
+		}
+		if code, typ, cancelled := graphAttrs(t, exp); code != codes.Error || typ != errorTypeCancelled || !cancelled {
+			t.Errorf("graph span = %v %q cancelled=%v, want ERROR cancelled", code, typ, cancelled)
+		}
+	})
 	t.Run("consumer stops reading", func(t *testing.T) {
 		f := withFake(t, oneNode())
 		exp := withSpans(t)
@@ -48,11 +70,14 @@ func TestGraphNodeFailureRules(t *testing.T) {
 		}
 		wantFailure(t, f, 5, 3, 2)
 		wantCancelledSpans(t, exp, 3, 2)
-		if fail, ok := graphOutcomes(f); fail != 0 || ok != 0 {
-			t.Errorf("graph outcomes failure=%d success=%d, want none for an abandoned run", fail, ok)
+		if fail, ok := graphOutcomes(f); fail != 1 || ok != 0 {
+			t.Errorf("graph outcomes failure=%d success=%d, want one failure for an abandoned run", fail, ok)
 		}
-		if s := graphSpan(t, exp); s.Status.Code != codes.Unset || !spanAbandoned(s) {
-			t.Errorf("graph span = %v abandoned=%v, want UNSET abandoned", s.Status.Code, spanAbandoned(s))
+		if s := graphSpan(t, exp); s.Status.Code != codes.Error || !spanAbandoned(s) {
+			t.Errorf("graph span = %v abandoned=%v, want ERROR abandoned", s.Status.Code, spanAbandoned(s))
+		}
+		if code, typ, cancelled := graphAttrs(t, exp); code != codes.Error || typ != errorTypeCancelled || !cancelled {
+			t.Errorf("graph span = %v %q cancelled=%v, want ERROR cancelled", code, typ, cancelled)
 		}
 	})
 	t.Run("cancelled context", func(t *testing.T) {

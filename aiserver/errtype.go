@@ -102,10 +102,11 @@ func classifyByPackage(err error) (string, int, bool) {
 }
 
 // isCancelled reports whether a failure is the application's cancellation:
-// the error is (or wraps) context.Canceled or context.DeadlineExceeded, or
-// ctx is already done, so whatever the provider returned came of it.
+// the error is (or wraps) context.Canceled, context.DeadlineExceeded or a
+// stream consumer stopping (errStreamAbandoned), or ctx is already done, so
+// whatever the provider returned came of it.
 func isCancelled(ctx context.Context, err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errStreamAbandoned) {
 		return true
 	}
 	return ctx != nil && ctx.Err() != nil

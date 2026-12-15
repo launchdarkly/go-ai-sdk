@@ -94,10 +94,14 @@ succeeded and whose second failed. A failure before any usage sends no token
 events. The error still returns to you unchanged. A shadow follows the same
 rules on its `$ld:ai-shadow:*` events, and so does every graph node, in
 `Graph(...)` and in the native runners (`ToClaudeAgents`, `ToOpenAIAgents`,
-`ToLangGraph`); judges do not. Graph-level events are unchanged: a failed run
-sends `$ld:ai:graph:invocation_failure`, and a graph stream you stop reading
-reports neither graph outcome, though the node you stopped reports its own
-cancelled failure. A failed graph span carries `error.type` as well.
+`ToLangGraph`); judges do not. A graph run that fails, or that you cancel
+(its `ctx` is cancelled or passes its deadline, or you stop reading a
+`Graph(...).Stream`), sends `$ld:ai:graph:invocation_failure` once under the
+graph's run id, and the `launchdarkly.graph` span ends ERROR with
+`error.type` (`cancelled` and `launchdarkly.run.cancelled = true` for a
+cancellation; an abandoned stream also keeps
+`launchdarkly.stream.abandoned = true`). The node you stopped reports its own
+cancelled failure too.
 
 The root span ends ERROR and carries the usage spent so far. A cancelled call
 has `error.type` `cancelled` and `launchdarkly.run.cancelled=true`; any other

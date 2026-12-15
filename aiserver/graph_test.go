@@ -596,17 +596,15 @@ func TestGraphStreamAbandonAndErrors(t *testing.T) {
 	if len(f.events("$ld:ai:graph:invocation_success")) != 0 || len(f.events("$ld:ai:graph:node")) != 1 {
 		t.Error("abandoned run tracked success or lost the entered node")
 	}
-	for _, s := range exp.GetSpans().Snapshots() {
-		if s.Name() != kitbase.GraphSpanName {
-			continue
-		}
-		abandoned := false
-		for _, a := range s.Attributes() {
-			abandoned = abandoned || (a.Key == "launchdarkly.stream.abandoned" && a.Value.AsBool())
-		}
-		if !abandoned || s.Status().Code != codes.Unset {
-			t.Errorf("graph span abandoned=%v status=%v", abandoned, s.Status().Code)
-		}
+	// Stopping the graph stream cancels the run: one invocation_failure under
+	// the run's id, and the graph span ERROR, cancelled and abandoned.
+	if fails := f.events("$ld:ai:graph:invocation_failure"); len(fails) != 1 || fails[0].Data["runId"] == nil || fails[0].Data["runId"] == "" {
+		t.Errorf("invocation_failure = %+v, want one with the run id", fails)
+	}
+	s := graphSpan(t, exp)
+	a := attrs(s)
+	if s.Status.Code != codes.Error || !spanAbandoned(s) || a["error.type"].AsString() != errorTypeCancelled || !a["launchdarkly.run.cancelled"].AsBool() {
+		t.Errorf("graph span status=%v abandoned=%v error.type=%q cancelled=%v", s.Status.Code, spanAbandoned(s), a["error.type"].AsString(), a["launchdarkly.run.cancelled"].AsBool())
 	}
 	// A graph that does not resolve surfaces that error on the first receive.
 	var gotErr error
@@ -828,14 +826,13 @@ func TestGraphSpanStatusOnEveryPath(t *testing.T) {
 		}); r != "consumer bug" {
 			t.Fatalf("panic value = %v, want the consumer's own", r)
 		}
-		if s := graphSpan(t, exp); s.Status.Code != codes.Unset || s.EndTime.IsZero() || !spanAbandoned(s) {
-			t.Errorf("graph span status=%v abandoned=%v", s.Status.Code, spanAbandoned(s))
+		if s := graphSpan(t, exp); s.Status.Code != codes.Error || s.EndTime.IsZero() || !spanAbandoned(s) || attrs(s)["error.type"].AsString() != errorTypeCancelled {
+			t.Errorf("graph span status=%v abandoned=%v error.type=%q", s.Status.Code, spanAbandoned(s), attrs(s)["error.type"].AsString())
 		}
-		// The graph-level outcome is unchanged: abandonment is neither success
-		// nor failure. The node the consumer stopped reading is a cancelled
-		// call, so it reports its own failure, as a Config stream does.
-		if len(f.events("$ld:ai:graph:invocation_failure")) != 0 || len(f.events("$ld:ai:graph:invocation_success")) != 0 {
-			t.Error("a consumer panic tracked a graph outcome")
+		// A consumer panic stops the consumer reading: the graph run is
+		// cancelled (one invocation_failure), and so is the node it stopped.
+		if len(f.events("$ld:ai:graph:invocation_failure")) != 1 || len(f.events("$ld:ai:graph:invocation_success")) != 0 {
+			t.Error("a consumer panic must track one graph failure and no success")
 		}
 		if len(f.events("$ld:ai:generation:error")) != 1 {
 			t.Errorf("node generation:error tracked %d times, want 1", len(f.events("$ld:ai:generation:error")))
