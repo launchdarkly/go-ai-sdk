@@ -890,39 +890,60 @@ func TestResolvedPromptShadows(t *testing.T) {
 			t.Errorf("RunShadow = %+v, %v", res, err)
 		}
 	})
-	t.Run("history is the resolved prompt's non-system messages", func(t *testing.T) {
-		withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
-		b := &shadowStub{out: "shadow"}
-		var tasks []ShadowTask
-		args := codeArgs()
-		args.Prompt = Prompt{Messages: []Message{
-			{Role: "system", Text: "You are brief."},
-			{Role: "user", Text: "earlier question"},
-			{Role: "assistant", Text: "earlier answer"},
-		}}
-		args.Handlers = []*ProviderHandler{b.handler("Anthropic")}
-		want := []Message{{Role: "user", Text: "earlier question"}, {Role: "assistant", Text: "earlier answer"}}
-		same := func(got []Message) bool {
+	t.Run("history is only what the app passes to Track", func(t *testing.T) {
+		// The served variation is another one whose prompt is a message list
+		// with template turns; those are its prompt, never the shadow's history.
+		other := otherVariation(map[string]any{"messages": []any{
+			map[string]any{"role": "system", "content": "Be brief."},
+			map[string]any{"role": "user", "content": "template question"},
+			map[string]any{"role": "assistant", "content": "template answer"},
+		}})
+		delete(other, "instructions")
+		other["shadowConfiguration"] = shadowedLinked()["shadowConfiguration"]
+		explicit := []Message{{Role: "user", Text: "earlier question"}, {Role: "assistant", Text: "earlier answer"}}
+		same := func(got, want []Message) bool {
 			return slices.EqualFunc(got, want, func(x, y Message) bool { return x.Role == y.Role && x.Text == y.Text })
 		}
+		for _, tc := range []struct {
+			name string
+			opts []TrackOption
+			want []Message
+		}{
+			{"none gives none", nil, nil},
+			{"an explicit history", []TrackOption{History(explicit)}, explicit},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				withResolveFake(t, map[string]any{"cfg": other})
+				b := &shadowStub{out: "shadow"}
+				args := codeArgs()
+				args.Prompt = Prompt{Messages: []Message{{Role: "system", Text: "code system"}}}
+				args.Handlers = []*ProviderHandler{b.handler("Anthropic")}
+				rp, _ := ResolvePrompt(bg, args)
+				if rp.Source != ResolvedSourceVariation || len(rp.Prompt.Messages) != 3 {
+					t.Fatalf("source %s, prompt %+v; want the other variation's template turns", rp.Source, rp.Prompt)
+				}
+				_, _ = rp.Track(bg, "the question", okCall("served"), tc.opts...)
+				backgroundRunning.Wait()
+				if b.count() != 1 || !same(b.calls[0].History, tc.want) || b.calls[0].UserInput != "the question" {
+					t.Fatalf("background shadow: %d runs, request %+v, want history %+v", b.count(), b.calls, tc.want)
+				}
 
-		rp, _ := ResolvePrompt(bg, args)
-		_, _ = rp.Track(bg, "the question", okCall("served"))
-		backgroundRunning.Wait()
-		if b.count() != 1 || !same(b.calls[0].History) || b.calls[0].UserInput != "the question" {
-			t.Fatalf("background shadow: %d runs, history %+v", b.count(), b.calls)
-		}
-
-		args.SkipShadows = true
-		args.OnShadowTask = func(task ShadowTask) { tasks = append(tasks, task) }
-		rp, _ = ResolvePrompt(bg, args)
-		_, _ = rp.Track(bg, "the question", okCall("served"))
-		if len(tasks) != 1 || !same(tasks[0].History) || tasks[0].UserInput != "the question" {
-			t.Fatalf("task history %+v", tasks)
-		}
-		rp.Prompt.Messages[1].Text = "changed after Track"
-		if !same(tasks[0].History) {
-			t.Error("the task's history shares the prompt's messages")
+				var tasks []ShadowTask
+				args.SkipShadows = true
+				args.OnShadowTask = func(task ShadowTask) { tasks = append(tasks, task) }
+				rp, _ = ResolvePrompt(bg, args)
+				_, _ = rp.Track(bg, "the question", okCall("served"), tc.opts...)
+				if len(tasks) != 1 || !same(tasks[0].History, tc.want) || tasks[0].UserInput != "the question" {
+					t.Fatalf("deferred task %+v, want history %+v", tasks, tc.want)
+				}
+				if tc.want != nil {
+					explicit[0].Text = "changed after Track"
+					defer func() { explicit[0].Text = "earlier question" }()
+					if tasks[0].History[0].Text != "earlier question" {
+						t.Error("the task's history shares the caller's slice")
+					}
+				}
+			})
 		}
 	})
 	t.Run("a task callback that panics is logged", func(t *testing.T) {

@@ -240,7 +240,7 @@ if errors.Is(err, aiserver.ErrConfigDisabled) {
 | `Graph(key, GraphOptions) *AgentGraph` | Model-driven multi-agent router; `.Invoke` / `.Stream` |
 | `ResolveGraph(ctx, key, ldctx, GraphOptions) (*GraphDefinition, error)` | Topology + node configs for native runners. A turned-off graph or node is `Enabled == false` and a nil error |
 | `InspectConfig(ctx, key, ldctx) (InspectResult, error)` | Read a variation without invoking a model. A turned-off variation is `Enabled == false` and a nil error |
-| `ResolvePrompt(ctx, ResolvePromptArgs) (*ResolvedPrompt, error)` | Resolve a prompt kept in code against its AI Config; `.Track(ctx, input, call)` records your own provider call as one run. See [Code-defined prompts](#code-defined-prompts) |
+| `ResolvePrompt(ctx, ResolvePromptArgs) (*ResolvedPrompt, error)` | Resolve a prompt kept in code against its AI Config; `.Track(ctx, input, call, opts...)` records your own provider call as one run. See [Code-defined prompts](#code-defined-prompts) |
 | `CreateHandler(ProvidesFor, invoke, stream, ContentCapture) *ProviderHandler` | Build a custom handler |
 | `Configure(SDKOptions) error` | Set the process-wide content-capture default |
 | `RunJudge` | Run a deferred judge task (`ProviderResponse.JudgeTasks`) on your own goroutine |
@@ -321,16 +321,18 @@ messages are joined with `"\n"` into one string (its other messages are
 dropped, with one warning), and an instruction string becomes one `system`
 message.
 
-`Track(ctx, input, call)` returns `call`'s response and error unchanged. A
+`Track(ctx, input, call, opts...)` returns `call`'s response and error unchanged. A
 run is one `Track` call with its own `runId`: `$ld:ai:generation:success` or
 `:error`, `$ld:ai:duration:total` and `$ld:ai:tokens:*` (when reported), and an
 `invoke_agent` root span with one `chat` span, the `feature_flag` event and
 the `launchdarkly.*` attributes, under the span in `ctx`. The events and
 spans name the model and provider the call used: on a linked run, the code's
 `Model` and `Provider`, even when the variation names others. The run's
-judges and shadows start only after `Track` has recorded it. A shadow gets
-the `Track` input, and the resolved prompt's non-system messages as its
-history. When the linked
+judges and shadows start only after `Track` has recorded it. A shadow runs
+on the `Track` input plus the conversation history you pass with
+`aiserver.History` (`rp.Track(ctx, input, call, aiserver.History(h))`),
+and none when you pass none. The resolved prompt's messages are never a
+shadow's history. When the linked
 variation's prompt or model differs from the code's, the root also carries
 `launchdarkly.code.drift = true`. Output text and usage are read from OpenAI
 Chat Completions and Responses, Anthropic Messages, Bedrock Converse and

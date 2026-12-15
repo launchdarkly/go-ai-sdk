@@ -370,9 +370,10 @@ func copyPrompt(p Prompt) Prompt {
 //
 // After a successful call the served variation's judges run in the
 // background (or go to OnJudgeTask with SkipJudges), then its sampled shadow
-// requests run (or go to OnShadowTask with SkipShadows), with input and, as
-// history, the resolved Prompt's non-system messages. Both start only once
-// Track has recorded the run, just before it returns. Shadows need
+// requests run (or go to OnShadowTask with SkipShadows), on input plus the
+// conversation history passed with History, if any; the resolved Prompt's
+// messages are never a shadow's history. Both start only once Track has recorded the run, just before
+// it returns. Shadows need
 // Handlers and a non-empty input. Shutdown cancels background work.
 //
 // A call that returns an error is a failed run: $ld:ai:generation:error and
@@ -389,17 +390,36 @@ func copyPrompt(p Prompt) Prompt {
 // On the fallback, Track runs call and records nothing. A call that panics
 // is tracked as a failed run and the panic continues. Track can be called
 // any number of times: each call is its own run. A nil call is an error.
-func (p *ResolvedPrompt) Track(ctx context.Context, input string, call func(context.Context) (any, error)) (any, error) {
+func (p *ResolvedPrompt) Track(ctx context.Context, input string, call func(context.Context) (any, error), opts ...TrackOption) (any, error) {
 	if call == nil {
 		return nil, errorf("ResolvedPrompt.Track: call is nil")
 	}
 	if p == nil || p.run == nil {
 		return call(ctx)
 	}
-	return p.run.track(ctx, p, input, call)
+	var o trackOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return p.run.track(ctx, p, input, copyHistory(o.history), call)
 }
 
-func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, call func(context.Context) (any, error)) (any, error) {
+// TrackOption configures one ResolvedPrompt.Track call.
+type TrackOption func(*trackOptions)
+
+type trackOptions struct {
+	history []Message
+}
+
+// History is the conversation before Track's input, for the run's shadow
+// requests: each shadow runs on the input plus these messages. Without it a
+// shadow gets no history; the resolved prompt's messages are never used.
+// The messages are copied.
+func History(messages []Message) TrackOption {
+	return func(o *trackOptions) { o.history = messages }
+}
+
+func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, history []Message, call func(context.Context) (any, error)) (any, error) {
 	var (
 		resp    any
 		callErr error
@@ -463,7 +483,7 @@ func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, 
 	// executeAndTrack has recorded the whole run (generation, duration,
 	// tokens and the spans), so the judges and shadows start only now, as the
 	// last step before Track returns, and never see the run unrecorded.
-	r.afterRun(ctx, input, promptHistory(p.Prompt), read, res.TrackData)
+	r.afterRun(ctx, input, history, read, res.TrackData)
 	return resp, nil
 }
 
@@ -489,21 +509,9 @@ func spanPrompt(p Prompt, input string) (string, []Message) {
 	return strings.Join(system, "\n"), turns
 }
 
-// promptHistory is the prompt form's history: the resolved prompt's
-// non-system messages, as the shadows' history. An instruction string has
-// none.
-func promptHistory(p Prompt) []Message {
-	var out []Message
-	for _, m := range p.Messages {
-		if m.Role != "system" {
-			out = append(out, m)
-		}
-	}
-	return copyHistory(out)
-}
-
 // afterRun schedules a successful run's judges and then its shadows. It
-// never fails the run. history goes to the shadows.
+// never fails the run. history, the app's own (History on Track), goes to
+// the shadows.
 func (r *promptRun) afterRun(ctx context.Context, input string, history []Message, read responseRead, td TrackData) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -537,7 +545,8 @@ func (r *promptRun) afterRun(ctx context.Context, input string, history []Messag
 
 // dispatchShadows selects the run's sampled shadows and runs them in the
 // background, or hands them to OnShadowTask. Each gets the Track input and
-// the resolved prompt's non-system messages as its history.
+// the history the app passed to Track, never the resolved prompt's messages:
+// when another variation is served those are its template turns.
 func (r *promptRun) dispatchShadows(ctx context.Context, input string, history []Message, td TrackData) {
 	if r.shadows == nil || r.shadows.shadows == nil {
 		return

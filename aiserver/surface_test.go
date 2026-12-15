@@ -19,7 +19,7 @@ var rootSurface = []string{
 	"ErrConfigureLocked", "ErrGraphDisabled", "ErrNoHandler", "ErrNotInitialized", "EventChunk", "EventDone",
 	"EventHandoff", "EventNodeDone", "EventNodeStart", "EventType", "GetClient", "Graph", "GraphDefinition",
 	"GraphEdge", "GraphNode", "GraphOptions", "GraphResponse", "GraphStreamEvent", "HandlerRequest",
-	"HandlerResult", "HandlerStreamEvent", "ImageSource", "InitClient", "InitOptions", "InitWithClient",
+	"HandlerResult", "HandlerStreamEvent", "History", "ImageSource", "InitClient", "InitOptions", "InitWithClient",
 	"InputDetails", "InspectConfig", "InspectResult", "InvokeFunc", "JudgeConfiguration", "JudgeRef",
 	"JudgeResult", "JudgeRunResult", "JudgeTask", "LDClient", "Message", "Mode", "ModeAgent", "ModeMessages",
 	"Model", "NativeGraphRunner", "NativeTool", "NewCallOptions", "NewRegistry", "PackageName",
@@ -27,7 +27,7 @@ var rootSurface = []string{
 	"RegistryEntries", "ResolveGraph", "ResolvePrompt", "ResolvePromptArgs", "ResolvedPrompt", "ResolvedSource",
 	"ResolvedSourceFallback", "ResolvedSourceLinked", "ResolvedSourceVariation", "RouteResult", "RunJudge", "RunNodeOptions", "RunShadow", "SDKOptions", "SetLogger",
 	"ShadowResult", "ShadowTask", "ShadowVariables", "Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
-	"ToolResultString", "Track", "TrackData", "TraverseVisitor", "VariationMeta", "WithConversationID",
+	"ToolResultString", "Track", "TrackData", "TrackOption", "TraverseVisitor", "VariationMeta", "WithConversationID",
 	"WithHistory", "WithVariables",
 }
 

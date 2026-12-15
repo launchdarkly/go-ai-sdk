@@ -297,6 +297,8 @@ reuse an LD client you already built.
   returns `ErrConfigureLocked` until `Shutdown`.
 - **`ResolvePrompt` has no handler of its own.** Its judges and shadows run
   only on `ResolvePromptArgs.Handlers`, and shadows also need a non-empty
-  `input` on `Track`.
+  `input` on `Track`. A shadow's history is only what the app passes with
+  `History` on `Track`, never the resolved prompt's messages (another
+  variation's are its template turns).
 - **Judges need a handler for their own provider.** A judge whose provider no
   handler covers is skipped, not run against the wrong API.
