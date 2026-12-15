@@ -238,6 +238,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: "anthropic", RequestModel: model,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	params := anthropic.MessageNewParams{
 		Model: anthropic.Model(model), MaxTokens: anthropicwire.MaxTokens(req.Config),

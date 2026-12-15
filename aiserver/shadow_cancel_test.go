@@ -3,20 +3,24 @@ package aiserver_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/launchdarkly/go-sdk-common/v3/ldreason"
 
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 // A shadow follows the Config rules through the same path: one that times
 // out after a model turn reported usage sends $ld:ai-shadow:tokens:* for
-// the tokens spent, beside its error and duration, and its root span ends
-// ERROR labelled cancelled.
+// the tokens spent, beside its error and duration, its result's error is
+// still "timeout", and its root span ends ERROR labelled cancelled.
 func TestShadowTimeoutSendsSpentTokens(t *testing.T) {
 	f := installJudged(t, 0, false)
 	rec := recordSpans(t) // after init, which installs its own tracer provider
@@ -34,7 +38,13 @@ func TestShadowTimeoutSendsSpentTokens(t *testing.T) {
 		},
 	}
 	handlers := []*aiserver.ProviderHandler{j.a.handler("OpenAI"), spent, j.judge.handler("JudgeCo")}
-	invokeAndWait(t, config(handlers, 30*time.Millisecond))
+	tasks := invokeAndWait(t, deferredConfig(handlers, 30*time.Millisecond)).ShadowTasks
+	if len(tasks) != 1 {
+		t.Fatalf("tasks %d", len(tasks))
+	}
+	if res := runShadow(t, context.Background(), tasks[0], handlers); res.Error != "timeout" {
+		t.Errorf("result error = %q, want timeout", res.Error)
+	}
 
 	for ev, want := range map[string]float64{
 		"$ld:ai-shadow:tokens:total": 5, "$ld:ai-shadow:tokens:input": 3, "$ld:ai-shadow:tokens:output": 2,
@@ -99,6 +109,48 @@ func TestShadowTimeoutWaitsForUsageReportedOnCancel(t *testing.T) {
 		got := f.metrics(ev)
 		if len(got) != 1 || got[0].metric != want {
 			t.Errorf("%s = %v, want one event of %v", ev, got, want)
+		}
+	}
+}
+
+// A shadow that Shutdown cancels returns at once rather than waiting out the
+// timeout grace for its handler, so a client initialized right after
+// Shutdown never receives that shadow's events.
+func TestShutdownCancelledShadowTracksNothingOnTheNextClient(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	started := make(chan struct{})
+	slow := &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: "Anthropic", Mode: aiserver.ModeMessages},
+		Invoke: func(ctx context.Context, _ aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(200 * time.Millisecond) // the handler is slow to stop
+			return aiserver.HandlerResult{Usage: map[string]any{"input": 3, "output": 4}}, ctx.Err()
+		},
+	}
+	handlers := []*aiserver.ProviderHandler{p.a.handler("OpenAI"), slow}
+	if _, err := config(handlers, time.Hour).Invoke(context.Background(), "hello", shadowUser); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shadow never started")
+	}
+	ctx := context.Background()
+	_ = aiserver.Shutdown(ctx)
+	next := &shadowLD{value: fallthroughPayload(), reason: ldreason.NewEvalReasonFallthrough()}
+	if _, err := aiserver.InitWithClient(ctx, next, aiserver.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bridge.WaitShadows()
+	time.Sleep(250 * time.Millisecond) // past the handler's own stop
+	next.mu.Lock()
+	defer next.mu.Unlock()
+	for _, e := range next.tracks {
+		if strings.HasPrefix(e.event, "$ld:ai-shadow:") {
+			t.Errorf("the next client received %s from a shadow cancelled by Shutdown", e.event)
 		}
 	}
 }

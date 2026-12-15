@@ -79,8 +79,9 @@ func checkToolErrorSpans(t *testing.T, spans []sdktrace.ReadOnlySpan, okName, ba
 	}
 }
 
-// Cancelling the context while a tool blocks ends the tool span ERROR with no
-// error.type: a cancelled run is not a tool failure.
+// Cancelling the context while a tool blocks in a directly called handler
+// ends the tool span ERROR as a cancellation, never tool_error: a cancelled
+// run is not a tool failure.
 func TestToolCancelNoErrorType(t *testing.T) {
 	h, _, exp := setup(t, toolResp("a", `{}`))
 	ctx, cancel := context.WithCancel(bg)
@@ -105,10 +106,12 @@ func TestToolCancelNoErrorType(t *testing.T) {
 		if s.Name() != "execute_tool a" {
 			continue
 		}
+		got := map[string]string{}
 		for _, a := range s.Attributes() {
-			if string(a.Key) == "error.type" {
-				t.Errorf("cancelled tool span has error.type=%q", a.Value.Emit())
-			}
+			got[string(a.Key)] = a.Value.Emit()
+		}
+		if got["error.type"] != "cancelled" || got["launchdarkly.run.cancelled"] != "true" {
+			t.Errorf("cancelled tool span has error.type=%q run.cancelled=%q, want cancelled", got["error.type"], got["launchdarkly.run.cancelled"])
 		}
 		if s.Status().Code != codes.Error {
 			t.Errorf("status=%v, want ERROR", s.Status().Code)

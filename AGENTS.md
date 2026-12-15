@@ -59,7 +59,8 @@ propagate tool errors; open its span tree with `handlerkit.StartHandlerRun`; ret
 provider usage in a shape `handlerkit.ParseUsage` reads (cache buckets unfolded for
 Anthropic/Bedrock, cache-inclusive input for OpenAI/LangChain); and on
 streaming, yield `chunk` events then exactly one `done`, stopping cleanly when
-the consumer stops. On a failed or abandoned turn, add the usage the provider
+the consumer stops, through a callback wrapped with `Run.Consumer` so a panic in
+the consumer's loop body ends the spans as an abandonment. On a failed or abandoned turn, add the usage the provider
 already reported (`Run.AddUsage(kitbase.Partial(...))`) before `Fail` or
 `Abandon`: on a `Config` call the kit run's usage is what a failed call reports
 as spent. A handler built without the kit returns `HandlerResult.Usage` with its

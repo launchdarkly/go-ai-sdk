@@ -237,6 +237,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: "openai", RequestModel: model,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	callable := handlerkit.CallableTools(req.Config, req.ToolHandlers)
 	params := newParams(req.Config, toInput(p))

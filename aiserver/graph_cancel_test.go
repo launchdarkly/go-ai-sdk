@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"testing"
 	"time"
 
@@ -119,4 +120,67 @@ func TestGraphNodeFailureRules(t *testing.T) {
 			t.Errorf("graph span = %v %q, want ERROR testAPIError", code, typ)
 		}
 	})
+}
+
+// In a two-node graph whose second node fails after a reported turn, the
+// first node keeps its success and sends no failure, the second sends its
+// own failure with the tokens it spent, and the run fails once.
+func TestGraphEarlierNodeKeepsItsSuccess(t *testing.T) {
+	f := withFake(t, twoNode(nil))
+	exp := withSpans(t)
+	ok := kitTestHandler(ModeAgent, firstTurn)
+	failing := kitTestHandler(ModeAgent, firstTurn, kitStep{err: &testAPIError{status: 500}})
+	pick := func(req HandlerRequest) *ProviderHandler {
+		if req.Config.Instructions == "leaf work" {
+			return failing
+		}
+		return ok
+	}
+	h := &ProviderHandler{ProvidesFor: ok.ProvidesFor,
+		Invoke: func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
+			return pick(req).Invoke(ctx, req)
+		},
+		Stream: func(ctx context.Context, req HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
+			return pick(req).Stream(ctx, req)
+		},
+	}
+	if _, err := Graph("g", GraphOptions{Handlers: []*ProviderHandler{h}}).Invoke(bg, "q", userCtx); err == nil {
+		t.Fatal("want the leaf node's error")
+	}
+	byNode := func(ev, node string) []trackCall {
+		var out []trackCall
+		for _, e := range f.events(ev) {
+			if e.Data["configKey"] == node {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	if n, e := len(byNode("$ld:ai:generation:success", "root-node")), len(byNode("$ld:ai:generation:error", "root-node")); n != 1 || e != 0 {
+		t.Errorf("root-node success=%d error=%d, want 1 and 0", n, e)
+	}
+	if n, e := len(byNode("$ld:ai:generation:success", "leaf-node")), len(byNode("$ld:ai:generation:error", "leaf-node")); n != 0 || e != 1 {
+		t.Errorf("leaf-node success=%d error=%d, want 0 and 1", n, e)
+	}
+	if got := byNode("$ld:ai:tokens:total", "leaf-node"); len(got) != 1 || got[0].Metric != 5 {
+		t.Errorf("leaf-node tokens:total = %v, want one event of 5", got)
+	}
+	if fail, succ := graphOutcomes(f); fail != 1 || succ != 0 {
+		t.Errorf("graph outcomes failure=%d success=%d, want one failure", fail, succ)
+	}
+	var okRoots, errRoots int
+	for _, s := range exp.GetSpans() {
+		if s.Name != "invoke_agent" {
+			continue
+		}
+		switch s.Status.Code {
+		case codes.Ok:
+			okRoots++
+		case codes.Error:
+			errRoots++
+		}
+	}
+	if okRoots != 1 || errRoots != 1 {
+		t.Errorf("node roots ok=%d error=%d, want 1 and 1", okRoots, errRoots)
+	}
 }

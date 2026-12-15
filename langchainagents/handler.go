@@ -160,6 +160,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		RequestModel: cfg.Model.Name,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	var res runResult
 	model, err := langchainwire.ResolveModel(r.Context(), h.opts.Model, h.opts.ModelFactory, cfg, nil, nil)

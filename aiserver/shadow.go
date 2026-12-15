@@ -42,8 +42,8 @@ const (
 
 var errShadowTimeout = errors.New("timeout")
 
-// shadowCancelGrace is how long a timed-out or cancelled shadow waits for its
-// handler to return, so usage the handler records as it stops still reaches
+// shadowCancelGrace is how long a timed-out shadow waits for its handler to
+// return, so usage the handler records or returns as it stops still reaches
 // the call's spent tokens. A handler that ignores its ctx is abandoned after
 // it.
 const shadowCancelGrace = time.Second
@@ -480,8 +480,10 @@ func shadowValue(cfg AiConfig, meta VariationMeta) ldvalue.Value {
 
 // withDeadline makes the handler fail with errShadowTimeout once timeout
 // passes, so the normal tracking path records the timeout once. A late
-// result is discarded. Once ctx is done it waits up to shadowCancelGrace for
-// the handler to return, so the tokens it spent are tracked.
+// result's output is discarded, but its usage is kept as a failed call's
+// is. At the timeout it waits up to shadowCancelGrace for the handler to
+// return, so the tokens it spent are tracked. A shadow cancelled by Shutdown
+// returns at once and records nothing.
 func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 	invoke := func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
 		ctx, cancel := context.WithTimeoutCause(ctx, timeout, errShadowTimeout)
@@ -503,17 +505,22 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 		select {
 		case o := <-done:
 			if errors.Is(context.Cause(ctx), errShadowTimeout) {
-				return HandlerResult{}, errShadowTimeout
+				return HandlerResult{Usage: o.res.Usage}, errShadowTimeout
 			}
 			return o.res, o.err
 		case <-ctx.Done():
+			cause := context.Cause(ctx)
+			if !errors.Is(cause, errShadowTimeout) {
+				return HandlerResult{}, cause
+			}
 			grace := time.NewTimer(shadowCancelGrace)
 			defer grace.Stop()
 			select {
-			case <-done:
+			case o := <-done:
+				return HandlerResult{Usage: o.res.Usage}, cause
 			case <-grace.C:
+				return HandlerResult{}, cause
 			}
-			return HandlerResult{}, context.Cause(ctx)
 		}
 	}
 	return &ProviderHandler{ProvidesFor: h.ProvidesFor, CaptureContent: h.CaptureContent, Invoke: invoke}

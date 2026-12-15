@@ -544,7 +544,8 @@ func TestStreamErrorAndAbandon(t *testing.T) {
 		t.Fatalf("abandoned spans = %d", len(snaps))
 	}
 	for _, s := range snaps {
-		if spanAttrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+		if a := spanAttrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+			a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 			t.Errorf("%s: attrs=%v status=%v", s.Name(), spanAttrs(s), s.Status().Code)
 		}
 	}

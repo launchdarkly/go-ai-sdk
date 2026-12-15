@@ -159,6 +159,7 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 		Tracer: e.Tracer, Name: SpanName, System: GenAISystem, Operation: SpanName, RequestModel: id,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 	if err != nil {
 		r.Fail(err)
 		return "", usage, false, err

@@ -159,16 +159,23 @@ type Run interface {
 	// Finish ends the root on success.
 	Finish(responseModel, output string)
 	// Fail records err on every open span and the root, with the usage
-	// reported so far. On a Config call each span also gets error.type: the
+	// reported so far. Outside a judge each span also gets error.type: the
 	// error's type (and http.response.status_code), or cancelled with
 	// launchdarkly.run.cancelled when the application cancelled the call.
 	Fail(err error)
 	// EndOnPanic, deferred right after StartHandlerRun, ends every open span
-	// ERROR on a panic, then re-panics.
+	// ERROR on a panic, then re-panics. A panic from the stream consumer's
+	// loop body ends them as Abandon does instead.
 	EndOnPanic()
+	// Consumer wraps a stream's onText callback, the one that yields chunks
+	// to the consumer, so a panic in the consumer's loop body is known to
+	// EndOnPanic as the consumer stopping, on a direct call too. It returns
+	// nil for nil.
+	Consumer(onText func(string) bool) func(string) bool
 	// Abandon ends every open span as abandoned when the stream consumer
-	// stops reading. On a Config call that is a cancellation: ERROR with
-	// error.type cancelled and launchdarkly.run.cancelled. Elsewhere UNSET.
+	// stops reading. That is a cancellation, on a Config call or a handler
+	// called directly: ERROR with error.type cancelled and
+	// launchdarkly.run.cancelled. In a judge the status stays UNSET.
 	Abandon()
 }
 
