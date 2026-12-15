@@ -174,11 +174,11 @@ LaunchDarkly endpoints), `OTLPEndpoint`, `ServiceName`, `Environment`, `WaitFor`
 
 Initialization paths:
 
-- **Lazy** — the first `Config(...)` or `Graph(...)` call, `ResolveGraph`, `ResolvePrompt` or
+- **Lazy.** The first `Config(...)` or `Graph(...)` call, `ResolveGraph`, `ResolvePrompt` or
   `InspectConfig` calls `InitClient` with an empty `InitOptions`, so every
   setting comes from the environment variables above.
-- **Explicit** — `InitClient(ctx, opts)` to pass options or fail fast at startup.
-- **Bring your own client** — `InitWithClient(ctx, ldClient, opts)` with any value
+- **Explicit.** Call `InitClient(ctx, opts)` to pass options or fail fast at startup.
+- **Bring your own client.** Call `InitWithClient(ctx, ldClient, opts)` with any value
   that satisfies `aiserver.LDClient` (a `*ldclient.LDClient` does). Like
   `InitClient`, it returns the installed client if there already is one, so
   call `Shutdown` first to switch clients.
