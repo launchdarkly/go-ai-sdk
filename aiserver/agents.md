@@ -122,7 +122,11 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    (`trackFailure`) sends duration and `generation:error` once, then the
    tokens it spent: the usage the handler returned with its error, else the
    scope's. A stream whose consumer stops reading (breaks out, or panics in
-   its loop body) is tracked the same way. A handler panic is tracked as an
+   its loop body) is tracked the same way; a consumer panic sets the scope's
+   `consumerPanicked` as it unwinds through `emit`, so the handler's
+   `EndOnPanic` ends its spans as `Abandon` does. With a handler that has no
+   `Stream`, `Invoke` has already finished and its spans ended OK when the
+   consumer stops, so only the events record the cancellation. A handler panic is tracked as an
    error and re-raised. Judges run without a scope and keep the old rules:
    no tokens on failure, and an abandoned stream tracks nothing. Native
    graph runners (`claudeagents`, `openaiagents`, `langchainagents`) track

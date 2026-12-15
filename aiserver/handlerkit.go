@@ -329,10 +329,16 @@ func (r *kitHandlerRun) Fail(err error) {
 
 // EndOnPanic, deferred right after kitStartHandlerRun, ends every open span
 // ERROR when the handler, a provider call or a tool panics, then re-panics.
+// A panic from a Config stream's consumer, unwinding through the handler's
+// yield, ends them as Abandon does instead: the consumer stopped reading.
 // Spans already ended are untouched.
 func (r *kitHandlerRun) EndOnPanic() {
 	if p := recover(); p != nil {
-		r.Fail(fmt.Errorf("panic: %v", p))
+		if r.call.consumerPanic() {
+			r.Abandon() // the stream consumer panicked: it stopped reading
+		} else {
+			r.Fail(fmt.Errorf("panic: %v", p))
+		}
 		panic(p)
 	}
 }

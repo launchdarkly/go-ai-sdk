@@ -232,6 +232,26 @@ func TestConfigStreamConsumerStopIsAFailure(t *testing.T) {
 			t.Error("root lacks launchdarkly.stream.abandoned=true")
 		}
 	})
+	t.Run("consumer panics", func(t *testing.T) {
+		exp := withSpans(t)
+		f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
+		h := kitTestHandler(ModeMessages, firstTurn, kitStep{usage: kitbase.SpanUsage{Input: 7, Output: 7}, text: "b"})
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("the consumer's panic was swallowed")
+				}
+			}()
+			for range Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{h}}).Stream(bg, "q", userCtx) {
+				panic("consumer bug")
+			}
+		}()
+		wantFailure(t, f, 5, 3, 2)
+		wantCancelledSpans(t, exp, 3, 2)
+		if !attrs(rootSpan(t, exp))["launchdarkly.stream.abandoned"].AsBool() {
+			t.Error("root lacks launchdarkly.stream.abandoned=true")
+		}
+	})
 	t.Run("invoke fallback", func(t *testing.T) {
 		f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
 		h := stubHandler("P", ModeMessages, "whole answer", map[string]any{"input": 4, "output": 6}, nil)
