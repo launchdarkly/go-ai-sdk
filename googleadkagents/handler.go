@@ -197,6 +197,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		System:       GenAISystem,
 		Operation:    SpanName,
 		RequestModel: cfg.Model.Name,
+		ProviderName: servingProvider(cfg.Provider.Name),
 	}, req, p)
 	defer span.EndOnPanic()
 
