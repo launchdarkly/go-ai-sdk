@@ -84,16 +84,21 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	case def.Root == nil:
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
 	}
-	if err := validateOptions(&g.opts.Handler); err != nil {
+	// Copy handler opts so Vertex project/location resolution does not race
+	// concurrent Invokes of the same NativeGraph.
+	handlerOpts := g.opts.Handler
+	if err := validateOptions(&handlerOpts); err != nil {
 		return aiserver.GraphResponse{}, err
 	}
+	run := *g
+	run.opts.Handler = handlerOpts
 
 	userCtx := g.opts.Context
 	runID := uuid.NewString()
 	graphTD := handlerkit.GraphTrackData(def)
 	graphTD.RunID = runID
 
-	ctx = sdkapi.StartInvocation(ctx, g.opts.Handler.CaptureContent)
+	ctx = sdkapi.StartInvocation(ctx, handlerOpts.CaptureContent)
 	spanCtx, span := otel.Tracer(PackageName).Start(ctx, kitbase.GraphSpanName)
 	defer span.End()
 	span.SetAttributes(attribute.String("launchdarkly.graph.key", def.Key))
@@ -105,7 +110,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	start := time.Now()
 	tracking := userCtx.IsDefined()
 
-	output, usage, path, err := g.runGraph(spanCtx, variables, history, input, runID, tracking, userCtx, graphTD)
+	output, usage, path, err := run.runGraph(spanCtx, variables, history, input, runID, tracking, userCtx, graphTD)
 	g.trackDuration(tracking, userCtx, graphTD, start)
 	if err != nil {
 		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
@@ -142,6 +147,8 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 	var totalUsage usageAccum
 	current := def.Root
 	currentInput := input
+	originalInput := input
+	var lastOutput string
 	visited := map[string]bool{}
 	seed := history // root visit only
 
@@ -195,6 +202,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 			}
 		}
 
+		lastOutput = nodeOutput
 		if handoffTarget != "" {
 			targetNode := def.GetNode(handoffTarget)
 			// Nil-check handoff target (#8): error instead of panic.
@@ -208,16 +216,17 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 			if tracking {
 				handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
 			}
+			// Same threading as aiserver.Graph: keep the original request for the next node.
+			currentInput = "[Original request]\n" + originalInput + "\n\n[Previous agent response]\n" + nodeOutput
 			current = targetNode
 		} else {
 			current = nil
 		}
-		currentInput = nodeOutput
 	}
 	if len(path) == 0 {
 		return "", totalUsage, path, nil
 	}
-	return currentInput, totalUsage, path, nil
+	return lastOutput, totalUsage, path, nil
 }
 
 func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, history []aiserver.Message, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {

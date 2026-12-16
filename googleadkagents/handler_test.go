@@ -463,11 +463,19 @@ func TestStreamKeepsPostToolFinalText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var chunks []string
 	var done string
 	for _, ev := range evs {
+		if ev.Type == aiserver.EventChunk {
+			chunks = append(chunks, ev.Text)
+		}
 		if ev.Type == aiserver.EventDone && ev.Output != nil {
 			done = *ev.Output
 		}
+	}
+	joined := strings.Join(chunks, "")
+	if !strings.Contains(joined, "pre") || !strings.Contains(joined, "answer") {
+		t.Fatalf("chunks = %v, want both turns streamed", chunks)
 	}
 	if !strings.Contains(done, "pre") || !strings.Contains(done, "answer") {
 		t.Fatalf("done.output = %q, want both turns", done)

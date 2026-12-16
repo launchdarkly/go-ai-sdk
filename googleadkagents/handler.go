@@ -305,11 +305,15 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			continue
 		}
 
-		// Non-partial: keep lastText for blocking; for streaming, append
-		// final-only turns that never emitted partials (e.g. post-tool answer).
+		// Non-partial: keep lastText for blocking; for streaming, emit and
+		// append final-only turns that never had partials (e.g. post-tool answer).
 		if isFinal(ev) && text != "" {
 			lastText = text
 			if onText != nil && !turnHadPartials {
+				if !onText(text) {
+					span.Abandon()
+					return "", usage, true, nil
+				}
 				streamed.WriteString(text)
 				hadPartials = true
 			}
