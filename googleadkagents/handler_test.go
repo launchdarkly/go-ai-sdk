@@ -3,6 +3,7 @@ package googleadkagents
 import (
 	"context"
 	"errors"
+	"iter"
 	"reflect"
 	"slices"
 	"strings"
@@ -10,6 +11,12 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
@@ -434,6 +441,86 @@ func TestModelParametersEmpty(t *testing.T) {
 	if gcc != nil {
 		t.Error("no recognized params should return nil config")
 	}
+}
+
+// TestStreamKeepsPostToolFinalText: a turn with partials must not drop a later
+// final-only turn from done.output.
+func TestStreamKeepsPostToolFinalText(t *testing.T) {
+	h, err := newHandler(Options{
+		Model: newFakeModel("gemini-2.0-flash"),
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+			return seqRunner{events: []*session.Event{
+				llmEvent("pre", true, 1, 1),
+				llmEvent("pre", false, 1, 1), // end turn 1 (already streamed)
+				llmEvent("answer", false, 2, 2), // turn 2 final-only
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs, err := collect(t, h, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done string
+	for _, ev := range evs {
+		if ev.Type == aiserver.EventDone && ev.Output != nil {
+			done = *ev.Output
+		}
+	}
+	if !strings.Contains(done, "pre") || !strings.Contains(done, "answer") {
+		t.Fatalf("done.output = %q, want both turns", done)
+	}
+}
+
+func TestFailedRunKeepsUsage(t *testing.T) {
+	hh := &handler{opts: Options{
+		Model: newFakeModel("gemini-2.0-flash"),
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+			return seqRunner{
+				events:   []*session.Event{llmEvent("x", false, 7, 3)},
+				errAfter: errors.New("boom"),
+			}, nil
+		},
+	}}
+	_, usage, _, runErr := hh.run(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "hi"}, nil)
+	if runErr == nil {
+		t.Fatal("expected error")
+	}
+	if usage.input != 7 || usage.output != 3 {
+		t.Fatalf("usage = %+v, want input=7 output=3 retained on error", usage)
+	}
+}
+
+type seqRunner struct {
+	events   []*session.Event
+	errAfter error
+}
+
+func (s seqRunner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...runner.RunOption) iter.Seq2[*session.Event, error] {
+	return func(yield func(*session.Event, error) bool) {
+		for _, ev := range s.events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+		if s.errAfter != nil {
+			yield(nil, s.errAfter)
+		}
+	}
+}
+
+func llmEvent(text string, partial bool, inTok, outTok int) *session.Event {
+	ev := &session.Event{}
+	ev.LLMResponse = model.LLMResponse{
+		Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: text}}},
+		Partial: partial,
+		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount: int32(inTok), CandidatesTokenCount: int32(outTok), TotalTokenCount: int32(inTok + outTok),
+		},
+	}
+	return ev
 }
 
 // --- import anchors for the test file ---

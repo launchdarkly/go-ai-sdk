@@ -20,6 +20,23 @@ func TestToAdkAgentsNilGraph(t *testing.T) {
 	}
 }
 
+func TestToAdkAgentsVertexValidation(t *testing.T) {
+	def := &aiserver.GraphDefinition{Key: "g", Enabled: true, Root: &aiserver.GraphNode{Key: "root"}}
+	g := ToAdkAgents(def, &NativeGraphOptions{Handler: Options{
+		UseVertexAI: true, Project: "p", Location: "us-central1", APIKey: "k",
+	}})
+	_, err := g.Invoke(bg, "hi")
+	if !errors.Is(err, ErrVertexAPIKey) {
+		t.Errorf("err = %v, want ErrVertexAPIKey", err)
+	}
+}
+
+func TestRoutingSuffixOnEdges(t *testing.T) {
+	if !strings.Contains(routingSuffix, "transfer tool") {
+		t.Fatal("routingSuffix missing transfer guidance")
+	}
+}
+
 func TestToAdkAgentsDisabledGraph(t *testing.T) {
 	def := &aiserver.GraphDefinition{Key: "g", Enabled: false}
 	g := ToAdkAgents(def, nil)

@@ -111,15 +111,23 @@ func NewHandler(opts Options) (*aiserver.ProviderHandler, error) {
 	return newHandler(opts)
 }
 
+func validateOptions(opts *Options) error {
+	if !opts.UseVertexAI {
+		return nil
+	}
+	opts.Project, opts.Location = vertexTarget(opts.Project, opts.Location)
+	if opts.Project == "" || opts.Location == "" {
+		return ErrVertexMissingProject
+	}
+	if opts.APIKey != "" {
+		return ErrVertexAPIKey
+	}
+	return nil
+}
+
 func newHandler(opts Options) (*aiserver.ProviderHandler, error) {
-	if opts.UseVertexAI {
-		opts.Project, opts.Location = vertexTarget(opts.Project, opts.Location)
-		if opts.Project == "" || opts.Location == "" {
-			return nil, ErrVertexMissingProject
-		}
-		if opts.APIKey != "" {
-			return nil, ErrVertexAPIKey
-		}
+	if err := validateOptions(&opts); err != nil {
+		return nil, err
 	}
 	h := &handler{opts: opts}
 	return sdkapi.CreateHandler(ProvidesFor, h.invoke, h.stream, opts.CaptureContent), nil
@@ -267,10 +275,12 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	var streamed strings.Builder
 	var hadPartials bool
 
+	var turnHadPartials bool
 	for ev, runErr := range r.Run(span.Context(), "user", "", userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
 			span.Fail(runErr)
-			return "", usageAccum{}, false, runErr
+			// Keep tokens already accumulated from earlier events.
+			return "", usage, false, runErr
 		}
 		if ev == nil {
 			continue
@@ -290,20 +300,24 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			if text != "" {
 				streamed.WriteString(text)
 				hadPartials = true
+				turnHadPartials = true
 			}
 			continue
 		}
 
-		// Non-partial event: only update lastText when there is actual
-		// text content (fix #6: don't clear on tool-call events).
+		// Non-partial: keep lastText for blocking; for streaming, append
+		// final-only turns that never emitted partials (e.g. post-tool answer).
 		if isFinal(ev) && text != "" {
 			lastText = text
+			if onText != nil && !turnHadPartials {
+				streamed.WriteString(text)
+				hadPartials = true
+			}
 		}
+		turnHadPartials = false
 	}
 
 	if onText != nil {
-		// Streaming: use the concatenation of partials if we had any,
-		// otherwise fall back to the final text (fix #3: no duplication).
 		if hadPartials {
 			output = streamed.String()
 		} else {

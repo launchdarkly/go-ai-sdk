@@ -55,6 +55,10 @@ type NativeGraph struct {
 	opts NativeGraphOptions
 }
 
+// routingSuffix matches aiserver's graph routing guidance so transfer tools
+// end the source turn instead of answering for the next node.
+const routingSuffix = "\n\nComplete your task using your available tools first. Only once your own part is done, call exactly one transfer tool to route to the next agent. Do not answer the parts of the request that belong to the agent you route to."
+
 // ToAdkAgents translates def into an agent tree run natively on the ADK
 // runner (toAdkAgents). opts may be nil. Errors for a nil, disabled or
 // rootless definition are returned by Invoke.
@@ -70,6 +74,7 @@ func ToAdkAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) *Nativ
 func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver.CallOption) (aiserver.GraphResponse, error) {
 	co := aiserver.NewCallOptions(opts...)
 	variables := co.Variables
+	history := co.History
 	def := g.def
 	switch {
 	case def == nil:
@@ -78,6 +83,9 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", aiserver.ErrGraphDisabled, def.Key)
 	case def.Root == nil:
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
+	}
+	if err := validateOptions(&g.opts.Handler); err != nil {
+		return aiserver.GraphResponse{}, err
 	}
 
 	userCtx := g.opts.Context
@@ -97,7 +105,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	start := time.Now()
 	tracking := userCtx.IsDefined()
 
-	output, usage, path, err := g.runGraph(spanCtx, variables, input, runID, tracking, userCtx, graphTD)
+	output, usage, path, err := g.runGraph(spanCtx, variables, history, input, runID, tracking, userCtx, graphTD)
 	g.trackDuration(tracking, userCtx, graphTD, start)
 	if err != nil {
 		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
@@ -128,13 +136,14 @@ func (g *NativeGraph) trackDuration(tracking bool, userCtx ldcontext.Context, gr
 	}
 }
 
-func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, input, runID string, tracking bool, userCtx ldcontext.Context, graphTD aiserver.TrackData) (string, usageAccum, []string, error) {
+func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, history []aiserver.Message, input, runID string, tracking bool, userCtx ldcontext.Context, graphTD aiserver.TrackData) (string, usageAccum, []string, error) {
 	def := g.def
 	var path []string
 	var totalUsage usageAccum
 	current := def.Root
 	currentInput := input
 	visited := map[string]bool{}
+	seed := history // root visit only
 
 	for current != nil {
 		// Cycle guard (#7): error if we revisit a node.
@@ -157,7 +166,8 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 		nodeStart := time.Now()
 
 		handoffTarget := ""
-		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, handlers, &handoffTarget)
+		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, seed, handlers, &handoffTarget)
+		seed = nil
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
 
 		// Per-node duration (#12).
@@ -210,9 +220,9 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 	return currentInput, totalUsage, path, nil
 }
 
-func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
+func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, history []aiserver.Message, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
 	cfg := node.Config
-	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent)
+	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables, History: history, UserInput: input}, aiserver.ModeAgent)
 
 	m, err := (&handler{opts: g.opts.Handler}).resolveModel(ctx, cfg)
 	if err != nil {
@@ -223,6 +233,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
 		Tracer:       PackageName,
 		System:       GenAISystem,
+		ProviderName: servingProvider(cfg.Provider.Name),
 		Operation:    SpanName,
 		RequestModel: cfg.Model.Name,
 		NoRoot:       true,
@@ -232,8 +243,9 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	tp := newTelemetryPlugin(cfg, span, handlers)
 	tp.instruction = p.System
 
+	edges := g.def.EdgesFrom(node.Key)
 	nodeTools := buildTools(cfg, handlers)
-	for _, e := range g.def.EdgesFrom(node.Key) {
+	for _, e := range edges {
 		targetKey := e.TargetKey
 		desc, _ := e.Handoff["description"].(string)
 		if desc == "" {
@@ -248,10 +260,15 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		}
 	}
 
+	instruction := p.System
+	if len(edges) > 0 {
+		instruction += routingSuffix
+	}
+
 	agentCfg := llmagent.Config{
 		Name:        sanitizeName(node.Key),
 		Model:       m,
-		Instruction: p.System,
+		Instruction: instruction,
 		Tools:       nodeTools,
 	}
 	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
@@ -295,9 +312,24 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		return "", usageAccum{}, err
 	}
 
+	// ponytail: fold text history into the user turn; full session seeding when multimodal history matters.
+	userText := input
+	if len(history) > 0 {
+		var b strings.Builder
+		for _, msg := range history {
+			if t := handlerkit.ContentText(msg); t != "" {
+				b.WriteString(msg.Role)
+				b.WriteString(": ")
+				b.WriteString(t)
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString(input)
+		userText = b.String()
+	}
 	userMsg := &genai.Content{
 		Role:  genai.RoleUser,
-		Parts: []*genai.Part{{Text: input}},
+		Parts: []*genai.Part{{Text: userText}},
 	}
 
 	var output string
@@ -318,6 +350,10 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 				output = text
 			}
 		}
+		// Transfer ends the source turn: stop consuming further model output.
+		if handoffTarget != nil && *handoffTarget != "" {
+			break
+		}
 	}
 	span.Finish(cfg.Model.Name, output)
 	return output, usage, nil
@@ -327,7 +363,10 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 func makeTransferTool(targetKey string, handoffTarget *string, description string) tool.Tool {
 	wrapper := func(ctx agent.Context, args map[string]any) (map[string]any, error) {
 		*handoffTarget = targetKey
-		return map[string]any{"transferred": targetKey}, nil
+		return map[string]any{
+			"transferred": targetKey,
+			"message":     "Handoff to " + targetKey + " recorded. " + targetKey + " takes over when your turn ends. Finish your own part, then end your turn. Do not answer for " + targetKey + ".",
+		}, nil
 	}
 	t, err := functiontool.New(functiontool.Config{
 		Name:        "transfer_to_" + sanitizeName(targetKey),

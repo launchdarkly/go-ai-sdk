@@ -1,6 +1,7 @@
 package googleadkagents
 
 import (
+	"strconv"
 	"strings"
 	"sync"
 
@@ -26,8 +27,9 @@ type telemetryPlugin struct {
 
 	mu       sync.Mutex
 	chat     trace.Span
-	tools    map[string]trace.Span // function-call id or tool name → span
-	toolArgs map[string]map[string]any
+	tools    map[string][]trace.Span // tool name → open spans (FIFO for parallel same-name calls)
+	toolArgs map[string][]map[string]any
+	toolSeq  int
 }
 
 func newTelemetryPlugin(cfg aiserver.AiConfig, span kitbase.Run, handlers map[string]aiserver.ToolHandler) *telemetryPlugin {
@@ -35,8 +37,8 @@ func newTelemetryPlugin(cfg aiserver.AiConfig, span kitbase.Run, handlers map[st
 		cfg:      cfg,
 		span:     span,
 		handlers: handlers,
-		tools:    map[string]trace.Span{},
-		toolArgs: map[string]map[string]any{},
+		tools:    map[string][]trace.Span{},
+		toolArgs: map[string][]map[string]any{},
 	}
 }
 
@@ -106,26 +108,37 @@ func (tp *telemetryPlugin) beforeTool(_ agent.Context, t tool.Tool, args map[str
 	if tp.span == nil {
 		return nil, nil
 	}
-	id := name
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
+	tp.toolSeq++
+	id := name + "#" + strconv.Itoa(tp.toolSeq)
 	s := tp.span.StartTool(name, id)
-	tp.tools[id] = s
-	tp.toolArgs[id] = args
+	tp.tools[name] = append(tp.tools[name], s)
+	tp.toolArgs[name] = append(tp.toolArgs[name], args)
 	tp.span.ToolArguments(s, args)
 	return nil, nil
+}
+
+func (tp *telemetryPlugin) takeToolSpan(name string) trace.Span {
+	queue := tp.tools[name]
+	if len(queue) == 0 {
+		return nil
+	}
+	s := queue[0]
+	tp.tools[name] = queue[1:]
+	if args := tp.toolArgs[name]; len(args) > 0 {
+		tp.toolArgs[name] = args[1:]
+	}
+	return s
 }
 
 func (tp *telemetryPlugin) afterTool(_ agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
 	if tp.span == nil {
 		return result, nil
 	}
-	id := t.Name()
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
-	s := tp.tools[id]
-	delete(tp.tools, id)
-	delete(tp.toolArgs, id)
+	s := tp.takeToolSpan(t.Name())
 	if s == nil {
 		return result, nil
 	}
@@ -140,12 +153,9 @@ func (tp *telemetryPlugin) onToolError(_ agent.Context, t tool.Tool, args map[st
 	if tp.span == nil {
 		return nil, err
 	}
-	id := t.Name()
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
-	s := tp.tools[id]
-	delete(tp.tools, id)
-	delete(tp.toolArgs, id)
+	s := tp.takeToolSpan(t.Name())
 	if s != nil {
 		tp.span.EndTool(s, err)
 	}
