@@ -49,3 +49,10 @@ lowercased.
 `GoogleAdkGraph` wraps the core model-driven graph runner.
 `ToAdkAgents` translates a resolved `*aiserver.GraphDefinition` into one ADK
 agent per node with `transfer_to_<target>` tools for edges.
+
+## Nested module
+
+This package is a nested Go module (`go/googleadkagents/go.mod`) with a
+`replace` directive pointing at the parent `go/` module. This is by design
+per A.30 — the monorepo publishes the parent module; release tags for this
+sub-module are TBD.

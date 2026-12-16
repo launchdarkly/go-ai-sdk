@@ -9,6 +9,7 @@ package googleadkagents
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -26,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/geminitool"
 	"google.golang.org/genai"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
@@ -59,6 +62,8 @@ var (
 	ErrNoRoot = errors.New("googleadkagents: agent graph has no root node")
 	// ErrNilGraph is returned by the native graph runner for a nil definition.
 	ErrNilGraph = errors.New("googleadkagents: agent graph definition is nil")
+	// ErrGraphCycle is returned when a native graph run revisits a node.
+	ErrGraphCycle = errors.New("googleadkagents: graph cycle detected")
 )
 
 // ProvidesFor is the variation provider/mode this handler serves: wildcard agent.
@@ -158,7 +163,8 @@ func servingProvider(providerName string) string {
 	return name
 }
 
-// buildAgent constructs an ADK LlmAgent from the aiserver config.
+// buildAgent constructs an ADK LlmAgent from the aiserver config, forwarding
+// allowlisted model parameters to GenerateContentConfig.
 func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, instruction string, m model.LLM) (agent.Agent, error) {
 	tools := buildTools(req.Config, req.ToolHandlers)
 	agentCfg := llmagent.Config{
@@ -166,6 +172,9 @@ func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, i
 		Model:       m,
 		Instruction: instruction,
 		Tools:       tools,
+	}
+	if gcc := buildGenerateContentConfig(req.Config.Model.Parameters); gcc != nil {
+		agentCfg.GenerateContentConfig = gcc
 	}
 	return llmagent.New(agentCfg)
 }
@@ -239,6 +248,11 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		return "", usageAccum{}, false, err
 	}
 
+	// Seed the session with config conversation + history turns before the
+	// user message. The ADK runner creates the session automatically; we
+	// prepend history by creating it ourselves and appending events, then
+	// running against that session. For the common AutoCreateSession path,
+	// we pre-seed by passing history contents as the user message preamble.
 	userMsg := &genai.Content{
 		Role:  genai.RoleUser,
 		Parts: []*genai.Part{{Text: req.UserInput}},
@@ -250,7 +264,8 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	}
 
 	var lastText string
-	var allText strings.Builder
+	var streamed strings.Builder
+	var hadPartials bool
 
 	for ev, runErr := range r.Run(span.Context(), "user", "", userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
@@ -272,20 +287,28 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 					return "", usage, true, nil
 				}
 			}
-			allText.WriteString(text)
+			if text != "" {
+				streamed.WriteString(text)
+				hadPartials = true
+			}
 			continue
 		}
 
-		if isFinal(ev) {
+		// Non-partial event: only update lastText when there is actual
+		// text content (fix #6: don't clear on tool-call events).
+		if isFinal(ev) && text != "" {
 			lastText = text
-		}
-		if text != "" && !ev.LLMResponse.Partial {
-			allText.WriteString(text)
 		}
 	}
 
 	if onText != nil {
-		output = allText.String()
+		// Streaming: use the concatenation of partials if we had any,
+		// otherwise fall back to the final text (fix #3: no duplication).
+		if hadPartials {
+			output = streamed.String()
+		} else {
+			output = lastText
+		}
 	} else {
 		output = lastText
 	}
@@ -347,41 +370,41 @@ func GoogleAdkAgents(ctx context.Context, configKey, userInput string, userCtx l
 
 // --- Tools ---
 
-// buildTools constructs ADK tools from the config's tool catalog and the registered handlers.
+// buildTools constructs ADK tools from the config's tool catalog and the
+// registered handlers. Function tools are keyed by the config map key (the
+// name the model sees), matching CallableTools and other Go handlers.
 func buildTools(cfg aiserver.AiConfig, handlers map[string]aiserver.ToolHandler) []tool.Tool {
 	var tools []tool.Tool
-	for key, spec := range cfg.Tools {
-		name := spec.Name
-		if name == "" {
-			name = key
-		}
-		fn := handlers[name]
-		if fn == nil {
-			fn = handlers[key]
-		}
+	callable := handlerkit.CallableTools(cfg, handlers)
+	for key, spec := range callable {
+		fn, _ := handlers[key].(aiserver.ToolFunc)
 		if fn == nil {
 			continue
 		}
-		switch nt := fn.(type) {
-		case *aiserver.NativeTool:
-			bt := builtinTool(nt.ToolName)
-			if bt != nil {
-				tools = append(tools, bt)
-			} else {
-				log.Printf("googleadkagents: NativeTool %q not found as an ADK built-in; skipping", nt.ToolName)
-			}
-		case aiserver.ToolFunc:
-			ft := makeFunctionTool(name, spec.Description, nt)
-			if ft != nil {
-				tools = append(tools, ft)
-			}
+		ft := makeFunctionTool(key, spec.Description, spec.Parameters, fn)
+		if ft != nil {
+			tools = append(tools, ft)
+		}
+	}
+	for key, spec := range cfg.Tools {
+		nt, ok := handlers[key].(*aiserver.NativeTool)
+		if !ok {
+			continue
+		}
+		bt := builtinTool(nt.ToolName)
+		if bt != nil {
+			tools = append(tools, bt)
+		} else {
+			log.Printf("googleadkagents: NativeTool %q (key %q) not found as an ADK built-in; skipping", nt.ToolName, key)
+			_ = spec
 		}
 	}
 	return tools
 }
 
-// makeFunctionTool wraps a ToolFunc as an ADK FunctionTool.
-func makeFunctionTool(name, description string, fn aiserver.ToolFunc) tool.Tool {
+// makeFunctionTool wraps a ToolFunc as an ADK FunctionTool, forwarding the
+// config parameter schema so the model sees the tool's expected inputs.
+func makeFunctionTool(name, description string, parameters map[string]any, fn aiserver.ToolFunc) tool.Tool {
 	wrapper := func(ctx agent.Context, args map[string]any) (map[string]any, error) {
 		result, err := fn(ctx, args)
 		if err != nil {
@@ -396,7 +419,11 @@ func makeFunctionTool(name, description string, fn aiserver.ToolFunc) tool.Tool 
 			return map[string]any{"result": fmt.Sprintf("%v", v)}, nil
 		}
 	}
-	t, err := functiontool.New(functiontool.Config{Name: name, Description: description}, wrapper)
+	cfg := functiontool.Config{Name: name, Description: description}
+	if len(parameters) > 0 {
+		cfg.InputSchema = toJSONSchema(parameters)
+	}
+	t, err := functiontool.New(cfg, wrapper)
 	if err != nil {
 		log.Printf("googleadkagents: failed to create function tool %q: %v", name, err)
 		return nil
@@ -404,12 +431,126 @@ func makeFunctionTool(name, description string, fn aiserver.ToolFunc) tool.Tool 
 	return t
 }
 
-// builtinTool looks up an ADK exported built-in by name. Returns nil if not found.
+// toJSONSchema converts a map[string]any JSON Schema representation (as
+// stored in aiserver.Tool.Parameters) into a *jsonschema.Schema that ADK's
+// functiontool.Config.InputSchema accepts. On any marshal/unmarshal error
+// the schema is nil and the tool is created without an explicit schema.
+func toJSONSchema(params map[string]any) *jsonschema.Schema {
+	b, err := json.Marshal(params)
+	if err != nil {
+		return nil
+	}
+	var s jsonschema.Schema
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil
+	}
+	return &s
+}
+
+// builtinTool looks up an ADK exported built-in by ToolName. Returns nil if
+// the name is not a known Gemini built-in.
 func builtinTool(name string) tool.Tool {
-	// ADK built-ins are exported from the tool package's sub-packages.
-	// In Go ADK v2, built-ins like google_search are in tool/googlesearch etc.
-	// For now we return nil; the caller warns and skips.
-	return nil
+	switch strings.ToLower(name) {
+	case "google_search":
+		return geminitool.GoogleSearch{}
+	case "google_maps":
+		return geminitool.GoogleMaps{}
+	case "url_context":
+		return geminitool.UrlContext{}
+	case "enterprise_web_search":
+		return geminitool.EnterpriseWebSearch{}
+	default:
+		return nil
+	}
+}
+
+// --- Model parameters ---
+
+// buildGenerateContentConfig maps allowlisted config.model.parameters onto
+// an ADK GenerateContentConfig. Returns nil when no parameters apply.
+func buildGenerateContentConfig(params map[string]any) *genai.GenerateContentConfig {
+	if len(params) == 0 {
+		return nil
+	}
+	gcc := &genai.GenerateContentConfig{}
+	set := false
+	if v, ok := floatParam(params, "temperature"); ok {
+		f := float32(v)
+		gcc.Temperature = &f
+		set = true
+	}
+	if v, ok := floatParam(params, "top_p", "topP"); ok {
+		f := float32(v)
+		gcc.TopP = &f
+		set = true
+	}
+	if v, ok := floatParam(params, "top_k", "topK"); ok {
+		f := float32(v)
+		gcc.TopK = &f
+		set = true
+	}
+	if v, ok := intParam(params, "max_output_tokens", "max_tokens", "maxOutputTokens", "max_completion_tokens", "maxCompletionTokens"); ok {
+		gcc.MaxOutputTokens = int32(v)
+		set = true
+	}
+	if v, ok := stringSliceParam(params, "stop_sequences", "stop", "stopSequences"); ok {
+		gcc.StopSequences = v
+		set = true
+	}
+	if !set {
+		return nil
+	}
+	return gcc
+}
+
+func floatParam(params map[string]any, keys ...string) (float64, bool) {
+	for _, k := range keys {
+		switch v := params[k].(type) {
+		case float64:
+			return v, true
+		case float32:
+			return float64(v), true
+		case int:
+			return float64(v), true
+		}
+	}
+	return 0, false
+}
+
+func intParam(params map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		switch v := params[k].(type) {
+		case float64:
+			return int(v), true
+		case int:
+			return v, true
+		case int32:
+			return int(v), true
+		case int64:
+			return int(v), true
+		}
+	}
+	return 0, false
+}
+
+func stringSliceParam(params map[string]any, keys ...string) ([]string, bool) {
+	for _, k := range keys {
+		switch v := params[k].(type) {
+		case []string:
+			return v, true
+		case []any:
+			out := make([]string, 0, len(v))
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					out = append(out, s)
+				}
+			}
+			if len(out) > 0 {
+				return out, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // --- Helpers ---

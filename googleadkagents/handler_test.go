@@ -5,12 +5,14 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 )
 
 func setup(t *testing.T, m *fakeModel) (*aiserver.ProviderHandler, *tracetest.InMemoryExporter) {
@@ -270,6 +272,167 @@ func TestProviderError(t *testing.T) {
 	}
 	if roots[0].Status().Code != codes.Error {
 		t.Errorf("status = %v, want Error", roots[0].Status())
+	}
+}
+
+// --- Bug fix tests ---
+
+// TestBuiltinGoogleSearch verifies that builtinTool wires google_search (#1).
+func TestBuiltinGoogleSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"google_search", true},
+		{"google_maps", true},
+		{"url_context", true},
+		{"enterprise_web_search", true},
+		{"unknown_tool", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bt := builtinTool(tc.name)
+			if (bt != nil) != tc.want {
+				t.Errorf("builtinTool(%q) = %v, want non-nil=%v", tc.name, bt, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuiltinGoogleSearchWired verifies that a NativeTool with ToolName
+// "google_search" produces a tool in the final list (#1).
+func TestBuiltinGoogleSearchWired(t *testing.T) {
+	config := cfg(func(c *aiserver.AiConfig) {
+		c.Tools = map[string]aiserver.Tool{
+			"search": funcTool("search the web", nil),
+		}
+	})
+	tools := buildTools(config, map[string]aiserver.ToolHandler{
+		"search": &aiserver.NativeTool{ToolName: "google_search"},
+	})
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(tools))
+	}
+	if tools[0].Name() != "google_search" {
+		t.Errorf("tool name = %q, want %q", tools[0].Name(), "google_search")
+	}
+}
+
+// TestHistorySeeded verifies that ComposePrompt turns are built from config
+// conversation + History + UserInput (#2). This tests the prompt composition
+// path, not session seeding which requires ADK integration.
+func TestHistorySeeded(t *testing.T) {
+	req := aiserver.HandlerRequest{
+		Config: cfg(func(c *aiserver.AiConfig) {
+			c.Messages = []aiserver.Message{
+				{Role: "user", Text: "earlier question"},
+				{Role: "assistant", Text: "earlier answer"},
+			}
+		}),
+		History: []aiserver.Message{
+			{Role: "user", Text: "followup"},
+			{Role: "assistant", Text: "followup answer"},
+		},
+		UserInput: "new question",
+	}
+	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
+	if len(p.Turns) < 4 {
+		t.Fatalf("expected at least 4 turns from config msgs + history + userInput, got %d", len(p.Turns))
+	}
+}
+
+// TestStreamNoDuplicate verifies streaming output doesn't duplicate final
+// text when partials already accumulated the content (#3).
+func TestStreamNoDuplicate(t *testing.T) {
+	m := newFakeModel("gemini-2.0-flash", textResponse("hello", 1, 1))
+	h, _ := setup(t, m)
+	evs, err := collect(t, h, aiserver.HandlerRequest{
+		Config:    cfg(nil),
+		UserInput: "hi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunks []string
+	var doneText string
+	for _, ev := range evs {
+		if ev.Type == aiserver.EventChunk {
+			chunks = append(chunks, ev.Text)
+		}
+		if ev.Type == aiserver.EventDone && ev.Output != nil {
+			doneText = *ev.Output
+		}
+	}
+	// The done.output should equal the concatenation of partials, NOT
+	// partials + final (which would double the text).
+	chunkConcat := strings.Join(chunks, "")
+	if doneText != chunkConcat && doneText != "hello" {
+		t.Errorf("done.output = %q, chunks concatenated = %q; should not be %q",
+			doneText, chunkConcat, chunkConcat+"hello")
+	}
+	if strings.Count(doneText, "hello") > 1 {
+		t.Errorf("done.output %q has duplicated content", doneText)
+	}
+}
+
+// TestToolIdentityUsesKey verifies tools are looked up by config map key (#5).
+func TestToolIdentityUsesKey(t *testing.T) {
+	fn := aiserver.ToolFunc(func(_ context.Context, args map[string]any) (any, error) {
+		return "ok", nil
+	})
+	config := cfg(func(c *aiserver.AiConfig) {
+		c.Tools = map[string]aiserver.Tool{
+			"my_key": {Name: "display_name", Description: "desc", Parameters: map[string]any{"type": "object"}},
+		}
+	})
+	tools := buildTools(config, map[string]aiserver.ToolHandler{
+		"my_key": fn,
+	})
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(tools))
+	}
+	// The tool name the model sees should be the config map key.
+	if tools[0].Name() != "my_key" {
+		t.Errorf("tool name = %q, want %q (the config key)", tools[0].Name(), "my_key")
+	}
+}
+
+// TestModelParametersForwarded verifies model parameters are applied (#9).
+func TestModelParametersForwarded(t *testing.T) {
+	gcc := buildGenerateContentConfig(map[string]any{
+		"temperature":  0.7,
+		"top_p":        0.9,
+		"top_k":        40.0,
+		"max_tokens":   1024.0,
+		"stop":         []any{"END"},
+	})
+	if gcc == nil {
+		t.Fatal("expected non-nil GenerateContentConfig")
+	}
+	if gcc.Temperature == nil || *gcc.Temperature != 0.7 {
+		t.Errorf("temperature = %v", gcc.Temperature)
+	}
+	if gcc.TopP == nil || *gcc.TopP != 0.9 {
+		t.Errorf("top_p = %v", gcc.TopP)
+	}
+	if gcc.TopK == nil || *gcc.TopK != 40.0 {
+		t.Errorf("top_k = %v", gcc.TopK)
+	}
+	if gcc.MaxOutputTokens != 1024 {
+		t.Errorf("max_output_tokens = %d, want 1024", gcc.MaxOutputTokens)
+	}
+	if len(gcc.StopSequences) != 1 || gcc.StopSequences[0] != "END" {
+		t.Errorf("stop_sequences = %v", gcc.StopSequences)
+	}
+}
+
+func TestModelParametersEmpty(t *testing.T) {
+	gcc := buildGenerateContentConfig(nil)
+	if gcc != nil {
+		t.Error("nil params should return nil config")
+	}
+	gcc = buildGenerateContentConfig(map[string]any{"unknown_param": true})
+	if gcc != nil {
+		t.Error("no recognized params should return nil config")
 	}
 }
 

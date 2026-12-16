@@ -134,8 +134,15 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 	var totalUsage usageAccum
 	current := def.Root
 	currentInput := input
+	visited := map[string]bool{}
 
 	for current != nil {
+		// Cycle guard (#7): error if we revisit a node.
+		if visited[current.Key] {
+			return "", totalUsage, path, fmt.Errorf("%w: node %q already visited in path %v", ErrGraphCycle, current.Key, path)
+		}
+		visited[current.Key] = true
+
 		if tracking {
 			handlerkit.TrackGraphEvent("$ld:ai:graph:node", userCtx, graphTD, map[string]any{"nodeKey": current.Key, "index": len(path)}, 1)
 		}
@@ -147,9 +154,16 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 			handlers = handlerkit.WrapToolHandlers(handlers, userCtx, nodeTD)
 		}
 
+		nodeStart := time.Now()
+
 		handoffTarget := ""
 		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, handlers, &handoffTarget)
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
+
+		// Per-node duration (#12).
+		if tracking {
+			aiserver.Track("$ld:ai:duration:total", userCtx, nodeTD, float64(time.Since(nodeStart).Milliseconds()))
+		}
 
 		if err != nil {
 			if tracking {
@@ -159,13 +173,32 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 		}
 		if tracking {
 			aiserver.Track("$ld:ai:generation:success", userCtx, nodeTD, 1)
+			// Per-node token events (#12).
+			for event, v := range map[string]float64{
+				"$ld:ai:tokens:total":  float64(nodeUsage.total),
+				"$ld:ai:tokens:input":  float64(nodeUsage.input),
+				"$ld:ai:tokens:output": float64(nodeUsage.output),
+			} {
+				if v > 0 {
+					aiserver.Track(event, userCtx, nodeTD, v)
+				}
+			}
 		}
 
 		if handoffTarget != "" {
+			targetNode := def.GetNode(handoffTarget)
+			// Nil-check handoff target (#8): error instead of panic.
+			if targetNode == nil {
+				if tracking {
+					handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_failure", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
+				}
+				return "", totalUsage, path, fmt.Errorf("googleadkagents: graph %q: handoff target %q not found", def.Key, handoffTarget)
+			}
+			// Handoff success tracked after target is confirmed valid (#11).
 			if tracking {
 				handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
 			}
-			current = def.GetNode(handoffTarget)
+			current = targetNode
 		} else {
 			current = nil
 		}
@@ -179,12 +212,25 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 
 func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
 	cfg := node.Config
-	instruction := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent).System
+	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent)
 
 	m, err := (&handler{opts: g.opts.Handler}).resolveModel(ctx, cfg)
 	if err != nil {
 		return "", usageAccum{}, err
 	}
+
+	// Per-node telemetry: open a handler run span (#10).
+	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
+		Tracer:       PackageName,
+		System:       GenAISystem,
+		Operation:    SpanName,
+		RequestModel: cfg.Model.Name,
+		NoRoot:       true,
+	}, aiserver.HandlerRequest{}, p)
+	defer span.EndOnPanic()
+
+	tp := newTelemetryPlugin(cfg, span, handlers)
+	tp.instruction = p.System
 
 	nodeTools := buildTools(cfg, handlers)
 	for _, e := range g.def.EdgesFrom(node.Key) {
@@ -202,34 +248,50 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		}
 	}
 
-	a, err := llmagent.New(llmagent.Config{
+	agentCfg := llmagent.Config{
 		Name:        sanitizeName(node.Key),
 		Model:       m,
-		Instruction: instruction,
+		Instruction: p.System,
 		Tools:       nodeTools,
-	})
+	}
+	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
+		agentCfg.GenerateContentConfig = gcc
+	}
+
+	a, err := llmagent.New(agentCfg)
 	if err != nil {
+		span.Fail(err)
 		return "", usageAccum{}, fmt.Errorf("googleadkagents: graph node %q: %w", node.Key, err)
 	}
 
-	p, err := plugin.New(plugin.Config{Name: "launchdarkly"})
+	adkPlugin, err := plugin.New(plugin.Config{
+		Name:                 "launchdarkly",
+		BeforeModelCallback:  tp.beforeModel,
+		AfterModelCallback:   tp.afterModel,
+		OnModelErrorCallback: tp.onModelError,
+		BeforeToolCallback:   tp.beforeTool,
+		AfterToolCallback:    tp.afterTool,
+		OnToolErrorCallback:  tp.onToolError,
+	})
 	if err != nil {
+		span.Fail(err)
 		return "", usageAccum{}, err
 	}
 
 	var r Runner
 	if g.opts.Handler.RunnerFactory != nil {
-		r, err = g.opts.Handler.RunnerFactory(ctx, a, p)
+		r, err = g.opts.Handler.RunnerFactory(ctx, a, adkPlugin)
 	} else {
 		r, err = runner.New(runner.Config{
 			AppName:           appName,
 			Agent:             a,
 			SessionService:    session.InMemoryService(),
 			AutoCreateSession: true,
-			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{adkPlugin}},
 		})
 	}
 	if err != nil {
+		span.Fail(err)
 		return "", usageAccum{}, err
 	}
 
@@ -242,6 +304,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	var usage usageAccum
 	for ev, runErr := range r.Run(ctx, "user", "", userMsg, agent.RunConfig{}) {
 		if runErr != nil {
+			span.Fail(runErr)
 			return "", usage, runErr
 		}
 		if ev == nil {
@@ -250,9 +313,13 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		um := eventUsage(ev)
 		usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
 		if !ev.LLMResponse.Partial && isFinal(ev) {
-			output = eventText(ev)
+			text := eventText(ev)
+			if text != "" {
+				output = text
+			}
 		}
 	}
+	span.Finish(cfg.Model.Name, output)
 	return output, usage, nil
 }
 
