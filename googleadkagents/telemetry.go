@@ -68,7 +68,7 @@ func (tp *telemetryPlugin) afterModel(_ agent.Context, resp *model.LLMResponse, 
 	chat := tp.chat
 	tp.chat = nil
 	if respErr != nil {
-		tp.span.EndTool(chat, respErr) // end() ERROR path
+		tp.span.FailChat(chat, respErr)
 		return resp, nil
 	}
 	if resp != nil && resp.Partial {
@@ -89,7 +89,7 @@ func (tp *telemetryPlugin) onModelError(_ agent.Context, _ *model.LLMRequest, er
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
 	if tp.chat != nil {
-		tp.span.EndTool(tp.chat, err)
+		tp.span.FailChat(tp.chat, err)
 		tp.chat = nil
 	}
 	return nil, err
