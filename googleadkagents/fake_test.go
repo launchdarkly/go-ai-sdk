@@ -37,7 +37,7 @@ func newFakeModel(name string, responses ...*model.LLMResponse) *fakeModel {
 	return &fakeModel{name: name, responses: responses}
 }
 
-func (m *fakeModel) Name() string                   { return m.name }
+func (m *fakeModel) Name() string                     { return m.name }
 func (m *fakeModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *fakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {

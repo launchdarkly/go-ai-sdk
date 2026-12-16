@@ -118,8 +118,8 @@ func resolve(t *testing.T, key string) *aiserver.GraphDefinition {
 // TestCycleGuard verifies that revisiting a node returns ErrGraphCycle (#7).
 func TestCycleGuard(t *testing.T) {
 	m := newFakeModel("gemini-2.0-flash",
-		textResponse("first", 1, 1),   // node-a response (will trigger handoff via transfer tool)
-		textResponse("second", 1, 1),  // node-b response (will trigger handoff back to a)
+		textResponse("first", 1, 1),  // node-a response (will trigger handoff via transfer tool)
+		textResponse("second", 1, 1), // node-b response (will trigger handoff back to a)
 	)
 	ld := &fakeLD{
 		variations: map[string]map[string]any{

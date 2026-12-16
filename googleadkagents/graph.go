@@ -408,7 +408,7 @@ type liveModel struct {
 	name string
 }
 
-func (m *liveModel) Name() string              { return m.name }
+func (m *liveModel) Name() string                     { return m.name }
 func (m *liveModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 func (m *liveModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) func(func(*model.LLMResponse, error) bool) {
 	return func(yield func(*model.LLMResponse, error) bool) {

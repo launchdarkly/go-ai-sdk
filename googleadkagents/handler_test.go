@@ -406,11 +406,11 @@ func TestToolIdentityUsesKey(t *testing.T) {
 // TestModelParametersForwarded verifies model parameters are applied (#9).
 func TestModelParametersForwarded(t *testing.T) {
 	gcc := buildGenerateContentConfig(map[string]any{
-		"temperature":  0.7,
-		"top_p":        0.9,
-		"top_k":        40.0,
-		"max_tokens":   1024.0,
-		"stop":         []any{"END"},
+		"temperature": 0.7,
+		"top_p":       0.9,
+		"top_k":       40.0,
+		"max_tokens":  1024.0,
+		"stop":        []any{"END"},
 	})
 	if gcc == nil {
 		t.Fatal("expected non-nil GenerateContentConfig")
@@ -451,7 +451,7 @@ func TestStreamKeepsPostToolFinalText(t *testing.T) {
 		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
 			return seqRunner{events: []*session.Event{
 				llmEvent("pre", true, 1, 1),
-				llmEvent("pre", false, 1, 1), // end turn 1 (already streamed)
+				llmEvent("pre", false, 1, 1),    // end turn 1 (already streamed)
 				llmEvent("answer", false, 2, 2), // turn 2 final-only
 			}}, nil
 		},
