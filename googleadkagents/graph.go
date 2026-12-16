@@ -23,13 +23,15 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 	"github.com/launchdarkly/go-ai-sdk/internal/sdkapi"
 )
 
 // GoogleAdkGraph returns aiserver's model-driven graph runner with this
 // package's agent handler as the only handler (googleAdkGraph).
 func GoogleAdkGraph(key string, options aiserver.GraphOptions, handlerOpts Options) (*aiserver.AgentGraph, error) {
-	aiserver.ReportUsage("google-adk-agents.googleAdkGraph", PackageName, PackageVersion)
+	handlerkit.ReportUsage("google-adk-agents.googleAdkGraph", PackageName, PackageVersion)
 	h, err := newHandler(handlerOpts)
 	if err != nil {
 		return nil, err
@@ -57,7 +59,7 @@ type NativeGraph struct {
 // runner (toAdkAgents). opts may be nil. Errors for a nil, disabled or
 // rootless definition are returned by Invoke.
 func ToAdkAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) *NativeGraph {
-	aiserver.ReportUsage("google-adk-agents.toAdkAgents", PackageName, PackageVersion)
+	handlerkit.ReportUsage("google-adk-agents.toAdkAgents", PackageName, PackageVersion)
 	if opts == nil {
 		opts = &NativeGraphOptions{}
 	}
@@ -80,36 +82,41 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 
 	userCtx := g.opts.Context
 	runID := uuid.NewString()
-	graphTD := def.TrackData()
+	graphTD := handlerkit.GraphTrackData(def)
 	graphTD.RunID = runID
 
 	ctx = sdkapi.StartInvocation(ctx, g.opts.Handler.CaptureContent)
-	spanCtx, span := otel.Tracer(PackageName).Start(ctx, aiserver.GraphSpanName)
+	spanCtx, span := otel.Tracer(PackageName).Start(ctx, kitbase.GraphSpanName)
 	defer span.End()
-	span.SetAttributes(attribute.String("ld.ai.graph.key", def.Key))
-	aiserver.SetLDSpanAttributesFor(span, graphTD, ldcontext.Context{})
+	span.SetAttributes(attribute.String("launchdarkly.graph.key", def.Key))
+	// The graph flag is not an AI Config, so its span has no variation, as in the
+	// other SDKs: no variation key and no feature_flag.result.* attributes.
+	spanTD := graphTD
+	spanTD.VariationKey = ""
+	handlerkit.SetLDSpanAttributesFor(span, spanTD, userCtx)
 	start := time.Now()
 	tracking := userCtx.IsDefined()
 
 	output, usage, path, err := g.runGraph(spanCtx, variables, input, runID, tracking, userCtx, graphTD)
 	g.trackDuration(tracking, userCtx, graphTD, start)
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		if tracking {
-			aiserver.TrackGraphEvent("$ld:ai:graph:invocation_failure", userCtx, graphTD, nil, 1)
+			handlerkit.TrackGraphEvent("$ld:ai:graph:invocation_failure", userCtx, graphTD, nil, 1)
 		}
 		return aiserver.GraphResponse{}, err
 	}
 	tokenUsage := aiserver.TokenUsage{Input: float64(usage.input), Output: float64(usage.output)}
 	tokenUsage.Total = tokenUsage.Input + tokenUsage.Output
 	span.SetAttributes(attribute.String("launchdarkly.graph.path", strings.Join(path, "->")))
-	aiserver.SetUsageSpanAttributes(span, aiserver.SpanUsage{Input: tokenUsage.Input, Output: tokenUsage.Output})
+	kitbase.SetUsageSpanAttributes(span, kitbase.SpanUsage{Input: tokenUsage.Input, Output: tokenUsage.Output})
 	if tokenUsage.Total > 0 && tracking {
-		aiserver.TrackGraphEvent("$ld:ai:graph:total_tokens", userCtx, graphTD, nil, tokenUsage.Total)
+		handlerkit.TrackGraphEvent("$ld:ai:graph:total_tokens", userCtx, graphTD, nil, tokenUsage.Total)
 	}
 	if tracking {
-		aiserver.TrackGraphEvent("$ld:ai:graph:invocation_success", userCtx, graphTD, nil, 1)
+		handlerkit.TrackGraphEvent("$ld:ai:graph:invocation_success", userCtx, graphTD, nil, 1)
 	}
 	span.SetStatus(codes.Ok, "")
 	return aiserver.GraphResponse{Response: output, Usage: tokenUsage}, nil
@@ -117,7 +124,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 
 func (g *NativeGraph) trackDuration(tracking bool, userCtx ldcontext.Context, graphTD aiserver.TrackData, start time.Time) {
 	if tracking {
-		aiserver.TrackGraphEvent("$ld:ai:graph:duration:total", userCtx, graphTD, nil, float64(time.Since(start).Milliseconds()))
+		handlerkit.TrackGraphEvent("$ld:ai:graph:duration:total", userCtx, graphTD, nil, float64(time.Since(start).Milliseconds()))
 	}
 }
 
@@ -130,33 +137,33 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 
 	for current != nil {
 		if tracking {
-			aiserver.TrackGraphEvent("$ld:ai:graph:node", userCtx, graphTD, map[string]any{"nodeKey": current.Key, "index": len(path)}, 1)
+			handlerkit.TrackGraphEvent("$ld:ai:graph:node", userCtx, graphTD, map[string]any{"nodeKey": current.Key, "index": len(path)}, 1)
 		}
 		path = append(path, current.Key)
 
 		handlers := g.opts.ToolHandlers
+		nodeTD := handlerkit.NodeTrackData(current, def.Key, runID)
 		if tracking {
-			handlers = aiserver.WrapToolHandlers(handlers, userCtx, current.TrackData(def.Key, runID))
+			handlers = handlerkit.WrapToolHandlers(handlers, userCtx, nodeTD)
 		}
 
 		handoffTarget := ""
 		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, handlers, &handoffTarget)
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
 
-		td := current.TrackData(def.Key, runID)
 		if err != nil {
 			if tracking {
-				aiserver.Track("$ld:ai:generation:error", userCtx, td, 1)
+				aiserver.Track("$ld:ai:generation:error", userCtx, nodeTD, 1)
 			}
 			return "", totalUsage, path, err
 		}
 		if tracking {
-			aiserver.Track("$ld:ai:generation:success", userCtx, td, 1)
+			aiserver.Track("$ld:ai:generation:success", userCtx, nodeTD, 1)
 		}
 
 		if handoffTarget != "" {
 			if tracking {
-				aiserver.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
+				handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
 			}
 			current = def.GetNode(handoffTarget)
 		} else {
@@ -172,7 +179,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, in
 
 func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
 	cfg := node.Config
-	instruction := aiserver.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent).System
+	instruction := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent).System
 
 	m, err := (&handler{opts: g.opts.Handler}).resolveModel(ctx, cfg)
 	if err != nil {

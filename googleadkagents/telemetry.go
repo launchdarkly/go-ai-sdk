@@ -11,6 +11,8 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 // telemetryPlugin hooks into the ADK runner lifecycle to emit OTel spans
@@ -18,7 +20,7 @@ import (
 // LaunchDarklyTelemetryPlugin.
 type telemetryPlugin struct {
 	cfg         aiserver.AiConfig
-	span        *aiserver.HandlerRun
+	span        kitbase.Run
 	handlers    map[string]aiserver.ToolHandler
 	instruction string
 
@@ -28,7 +30,7 @@ type telemetryPlugin struct {
 	toolArgs map[string]map[string]any
 }
 
-func newTelemetryPlugin(cfg aiserver.AiConfig, span *aiserver.HandlerRun, handlers map[string]aiserver.ToolHandler) *telemetryPlugin {
+func newTelemetryPlugin(cfg aiserver.AiConfig, span kitbase.Run, handlers map[string]aiserver.ToolHandler) *telemetryPlugin {
 	return &telemetryPlugin{
 		cfg:      cfg,
 		span:     span,
@@ -46,7 +48,7 @@ func (tp *telemetryPlugin) beforeModel(_ agent.Context, _ *model.LLMRequest) (*m
 	defer tp.mu.Unlock()
 	if tp.chat != nil {
 		// Overlapping model calls: end the previous chat span without usage.
-		tp.span.EndChat(tp.chat, tp.cfg.Model.Name, aiserver.SpanUsage{}, "")
+		tp.span.EndChat(tp.chat, tp.cfg.Model.Name, kitbase.SpanUsage{}, "")
 	}
 	tp.chat = tp.span.StartChat(tp.cfg.Model.Name)
 	return nil, nil
@@ -96,7 +98,7 @@ func (tp *telemetryPlugin) beforeTool(_ agent.Context, t tool.Tool, args map[str
 	for key, fn := range tp.handlers {
 		if nt, ok := fn.(*aiserver.NativeTool); ok {
 			if nt.ToolName == name || key == name {
-				nt.Track()
+				handlerkit.TrackNativeTool(nt)
 				break
 			}
 		}
@@ -150,11 +152,11 @@ func (tp *telemetryPlugin) onToolError(_ agent.Context, t tool.Tool, args map[st
 	return nil, err
 }
 
-func spanUsageFromResponse(resp *model.LLMResponse) (aiserver.SpanUsage, string) {
+func spanUsageFromResponse(resp *model.LLMResponse) (kitbase.SpanUsage, string) {
 	if resp == nil {
-		return aiserver.SpanUsage{}, ""
+		return kitbase.SpanUsage{}, ""
 	}
-	var u aiserver.SpanUsage
+	var u kitbase.SpanUsage
 	if m := resp.UsageMetadata; m != nil {
 		u.Input = float64(m.PromptTokenCount)
 		u.Output = float64(m.CandidatesTokenCount)

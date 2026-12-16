@@ -29,6 +29,8 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 	"github.com/launchdarkly/go-ai-sdk/internal/sdkapi"
 )
 
@@ -67,7 +69,7 @@ var googleProviders = map[string]bool{
 	"google": true, "gemini": true, "vertex": true, "google-genai": true, "gcp.gemini": true, "": true,
 }
 
-func init() { aiserver.RegisterAiSdkPackage(PackageName, PackageVersion) }
+func init() { handlerkit.RegisterAiSdkPackage(PackageName, PackageVersion) }
 
 // RunnerFactory builds a runner from an agent and a plugin. It is an
 // injectable seam so tests can replace the ADK runtime.
@@ -100,7 +102,7 @@ type Options struct {
 
 // NewHandler returns the Google ADK agent handler (createGoogleAdkAgentsHandler).
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error) {
-	aiserver.ReportUsage("google-adk-agents.createGoogleAdkAgentsHandler", PackageName, PackageVersion)
+	handlerkit.ReportUsage("google-adk-agents.createGoogleAdkAgentsHandler", PackageName, PackageVersion)
 	return newHandler(opts)
 }
 
@@ -190,8 +192,8 @@ func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plug
 
 func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText func(string) bool) (output string, usage usageAccum, abandoned bool, err error) {
 	cfg := req.Config
-	p := aiserver.ComposePrompt(req, aiserver.ModeAgent)
-	span := aiserver.StartHandlerRun(ctx, aiserver.HandlerSpanOptions{
+	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
+	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
 		Tracer:       PackageName,
 		Name:         SpanName,
 		System:       GenAISystem,
@@ -200,6 +202,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		ProviderName: servingProvider(cfg.Provider.Name),
 	}, req, p)
 	defer span.EndOnPanic()
+	onText = span.Consumer(onText)
 
 	m, err := h.resolveModel(span.Context(), cfg)
 	if err != nil {
@@ -328,7 +331,7 @@ type InvokeOptions struct {
 
 // GoogleAdkAgents invokes configKey through a fresh Google ADK agent handler (googleAdkAgents).
 func GoogleAdkAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
-	aiserver.ReportUsage("google-adk-agents.googleAdkAgents", PackageName, PackageVersion)
+	handlerkit.ReportUsage("google-adk-agents.googleAdkAgents", PackageName, PackageVersion)
 	if opts == nil {
 		opts = &InvokeOptions{}
 	}
