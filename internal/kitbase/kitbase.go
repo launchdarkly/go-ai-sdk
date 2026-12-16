@@ -52,6 +52,18 @@ func (u *SpanUsage) Add(o SpanUsage) {
 	u.CacheCreation += o.CacheCreation
 }
 
+// HandlerUsage is the usage map a handler returns: input is uncached, so
+// handlerkit.ParseUsage folds the cache buckets back in exactly once.
+func HandlerUsage(u SpanUsage) map[string]any {
+	if u.CacheRead == 0 && u.CacheCreation == 0 {
+		return map[string]any{"input_tokens": u.Input, "output_tokens": u.Output}
+	}
+	return map[string]any{
+		"input_tokens": u.Input - u.CacheRead - u.CacheCreation, "output_tokens": u.Output,
+		"cache_read_input_tokens": u.CacheRead, "cache_creation_input_tokens": u.CacheCreation,
+	}
+}
+
 // SetUsageSpanAttributes writes the token usage span attributes and their
 // OpenLLMetry aliases. Total is always input + output.
 func SetUsageSpanAttributes(span trace.Span, u SpanUsage) {

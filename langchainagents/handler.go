@@ -140,7 +140,7 @@ type runResult struct {
 }
 
 func (r runResult) rawUsage() map[string]any {
-	return map[string]any{"input_tokens": r.usage.Input, "output_tokens": r.usage.Output}
+	return kitbase.HandlerUsage(r.usage)
 }
 
 // run builds the ReAct agent for req and runs it; onText is nil when
