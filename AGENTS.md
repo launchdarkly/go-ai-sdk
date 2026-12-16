@@ -16,6 +16,7 @@ Tier 0  aiserver                 core: no provider SDK imports
         internal/conndiag    test-only: on a failed test, logs who closed each client connection (imported by _test.go files only)
 Tier 1  claudemessages openaimessages bedrockmessages langchainmessages
         claudeagents   openaiagents   bedrockagents
+        googleadkagents (nested module; own go.mod with google.golang.org/adk/v2)
         internal/{anthropicwire,openaiwire,bedrockwire}  provider wire helpers for each provider's messages/agents pair; bedrockwire is also used by llms and langchainwire
         internal/procgroup  runs a child in its own process group, killed as a group on cancel (Unix; no-op elsewhere)
         internal/langchainwire  LangChain wire helper for langchainmessages/langchainagents; builds the built-in llms models (imports llms and internal/bedrockwire, plus the anthropic/openai option packages, bedrockruntime and genai for retries)
@@ -85,6 +86,7 @@ Built-ins per provider (only the agent handlers wire `NativeTool`; every
 |---|---|---|---|
 | Anthropic | `claudeagents` (`builtins.go`, `handler.go` `serverTool`, `hosttools.go`) | `ClaudeWebSearch` (`WebSearch`) → `web_search_20250305`; `ClaudeWebFetch` (`WebFetch`) → `web_fetch_20250910` server tools. `ClaudeBash`, `ClaudeRead`, `ClaudeEdit`, `ClaudeWrite`, `ClaudeGlob`, `ClaudeGrep`, `ClaudeTodoWrite`, `ClaudeNotebookEdit` → function tools under the Claude Code name and schema, executed on the host; file tools confined to `Options.WorkDir` (`os.Root`), Bash not sandboxed. `handlerkit.TrackNativeTool` fires per call. | Any other `ToolName`: the config fails with `ErrUnsupportedNativeTool` |
 | OpenAI | `openaiagents` (`runner.go` `newAgent`, `openaiwire.HostedTool`) | No exported sentinels: `&aiserver.NativeTool{ToolName: "web_search"}` (or any hosted Responses tool type, e.g. `file_search`, `code_interpreter`) becomes a hosted tool `{"type": ToolName, ...customParameters}`. `handlerkit.TrackNativeTool` fires on the matching `<type>_call` output item. | — (the type is passed through; the API rejects unknown types) |
+| Google ADK | `googleadkagents` (nested module, `handler.go` `buildTools`, `telemetry.go`) | `&aiserver.NativeTool{ToolName: "google_search"}` (or any ADK exported built-in) is looked up as an exported tool from `google.golang.org/adk/v2/tool`. `handlerkit.TrackNativeTool` fires via the `BeforeToolCallback`. | Unknown `ToolName`: skipped with one log warning |
 | Bedrock | `bedrockagents` | none | `NativeTool` is not wired |
 | LangChain | `langchainmessages`, `langchainagents` (`ToLangGraph`) | none | `NativeTool` is not wired: the messages handler and the `langchainagents` agent handler drop it silently; a `ToLangGraph` node skips it with one `WARN` per tool key per process |
 

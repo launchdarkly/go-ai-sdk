@@ -1,0 +1,300 @@
+package googleadkagents
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/genai"
+
+	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/sdkapi"
+)
+
+// GoogleAdkGraph returns aiserver's model-driven graph runner with this
+// package's agent handler as the only handler (googleAdkGraph).
+func GoogleAdkGraph(key string, options aiserver.GraphOptions, handlerOpts Options) (*aiserver.AgentGraph, error) {
+	aiserver.ReportUsage("google-adk-agents.googleAdkGraph", PackageName, PackageVersion)
+	h, err := newHandler(handlerOpts)
+	if err != nil {
+		return nil, err
+	}
+	options.Handlers = []*aiserver.ProviderHandler{h}
+	return sdkapi.Graph(key, options), nil
+}
+
+// NativeGraphOptions configure ToAdkAgents.
+type NativeGraphOptions struct {
+	ToolHandlers map[string]aiserver.ToolHandler
+	Context      ldcontext.Context
+	Handler      Options
+}
+
+var _ aiserver.NativeGraphRunner = (*NativeGraph)(nil)
+
+// NativeGraph runs a resolved graph as one multi-agent run with ADK.
+type NativeGraph struct {
+	def  *aiserver.GraphDefinition
+	opts NativeGraphOptions
+}
+
+// ToAdkAgents translates def into an agent tree run natively on the ADK
+// runner (toAdkAgents). opts may be nil. Errors for a nil, disabled or
+// rootless definition are returned by Invoke.
+func ToAdkAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) *NativeGraph {
+	aiserver.ReportUsage("google-adk-agents.toAdkAgents", PackageName, PackageVersion)
+	if opts == nil {
+		opts = &NativeGraphOptions{}
+	}
+	return &NativeGraph{def: def, opts: *opts}
+}
+
+// Invoke runs the graph from the root with input.
+func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver.CallOption) (aiserver.GraphResponse, error) {
+	co := aiserver.NewCallOptions(opts...)
+	variables := co.Variables
+	def := g.def
+	switch {
+	case def == nil:
+		return aiserver.GraphResponse{}, ErrNilGraph
+	case !def.Enabled:
+		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", aiserver.ErrGraphDisabled, def.Key)
+	case def.Root == nil:
+		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
+	}
+
+	userCtx := g.opts.Context
+	runID := uuid.NewString()
+	graphTD := def.TrackData()
+	graphTD.RunID = runID
+
+	ctx = sdkapi.StartInvocation(ctx, g.opts.Handler.CaptureContent)
+	spanCtx, span := otel.Tracer(PackageName).Start(ctx, aiserver.GraphSpanName)
+	defer span.End()
+	span.SetAttributes(attribute.String("ld.ai.graph.key", def.Key))
+	aiserver.SetLDSpanAttributesFor(span, graphTD, ldcontext.Context{})
+	start := time.Now()
+	tracking := userCtx.IsDefined()
+
+	output, usage, path, err := g.runGraph(spanCtx, variables, input, runID, tracking, userCtx, graphTD)
+	g.trackDuration(tracking, userCtx, graphTD, start)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		if tracking {
+			aiserver.TrackGraphEvent("$ld:ai:graph:invocation_failure", userCtx, graphTD, nil, 1)
+		}
+		return aiserver.GraphResponse{}, err
+	}
+	tokenUsage := aiserver.TokenUsage{Input: float64(usage.input), Output: float64(usage.output)}
+	tokenUsage.Total = tokenUsage.Input + tokenUsage.Output
+	span.SetAttributes(attribute.String("launchdarkly.graph.path", strings.Join(path, "->")))
+	aiserver.SetUsageSpanAttributes(span, aiserver.SpanUsage{Input: tokenUsage.Input, Output: tokenUsage.Output})
+	if tokenUsage.Total > 0 && tracking {
+		aiserver.TrackGraphEvent("$ld:ai:graph:total_tokens", userCtx, graphTD, nil, tokenUsage.Total)
+	}
+	if tracking {
+		aiserver.TrackGraphEvent("$ld:ai:graph:invocation_success", userCtx, graphTD, nil, 1)
+	}
+	span.SetStatus(codes.Ok, "")
+	return aiserver.GraphResponse{Response: output, Usage: tokenUsage}, nil
+}
+
+func (g *NativeGraph) trackDuration(tracking bool, userCtx ldcontext.Context, graphTD aiserver.TrackData, start time.Time) {
+	if tracking {
+		aiserver.TrackGraphEvent("$ld:ai:graph:duration:total", userCtx, graphTD, nil, float64(time.Since(start).Milliseconds()))
+	}
+}
+
+func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, input, runID string, tracking bool, userCtx ldcontext.Context, graphTD aiserver.TrackData) (string, usageAccum, []string, error) {
+	def := g.def
+	var path []string
+	var totalUsage usageAccum
+	current := def.Root
+	currentInput := input
+
+	for current != nil {
+		if tracking {
+			aiserver.TrackGraphEvent("$ld:ai:graph:node", userCtx, graphTD, map[string]any{"nodeKey": current.Key, "index": len(path)}, 1)
+		}
+		path = append(path, current.Key)
+
+		handlers := g.opts.ToolHandlers
+		if tracking {
+			handlers = aiserver.WrapToolHandlers(handlers, userCtx, current.TrackData(def.Key, runID))
+		}
+
+		handoffTarget := ""
+		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, handlers, &handoffTarget)
+		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
+
+		td := current.TrackData(def.Key, runID)
+		if err != nil {
+			if tracking {
+				aiserver.Track("$ld:ai:generation:error", userCtx, td, 1)
+			}
+			return "", totalUsage, path, err
+		}
+		if tracking {
+			aiserver.Track("$ld:ai:generation:success", userCtx, td, 1)
+		}
+
+		if handoffTarget != "" {
+			if tracking {
+				aiserver.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
+			}
+			current = def.GetNode(handoffTarget)
+		} else {
+			current = nil
+		}
+		currentInput = nodeOutput
+	}
+	if len(path) == 0 {
+		return "", totalUsage, path, nil
+	}
+	return currentInput, totalUsage, path, nil
+}
+
+func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
+	cfg := node.Config
+	instruction := aiserver.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables}, aiserver.ModeAgent).System
+
+	m, err := (&handler{opts: g.opts.Handler}).resolveModel(ctx, cfg)
+	if err != nil {
+		return "", usageAccum{}, err
+	}
+
+	nodeTools := buildTools(cfg, handlers)
+	for _, e := range g.def.EdgesFrom(node.Key) {
+		targetKey := e.TargetKey
+		desc, _ := e.Handoff["description"].(string)
+		if desc == "" {
+			targetNode := g.def.GetNode(targetKey)
+			if targetNode != nil {
+				desc = "Transfer control to " + targetKey
+			}
+		}
+		tt := makeTransferTool(targetKey, handoffTarget, desc)
+		if tt != nil {
+			nodeTools = append(nodeTools, tt)
+		}
+	}
+
+	a, err := llmagent.New(llmagent.Config{
+		Name:        sanitizeName(node.Key),
+		Model:       m,
+		Instruction: instruction,
+		Tools:       nodeTools,
+	})
+	if err != nil {
+		return "", usageAccum{}, fmt.Errorf("googleadkagents: graph node %q: %w", node.Key, err)
+	}
+
+	p, err := plugin.New(plugin.Config{Name: "launchdarkly"})
+	if err != nil {
+		return "", usageAccum{}, err
+	}
+
+	var r Runner
+	if g.opts.Handler.RunnerFactory != nil {
+		r, err = g.opts.Handler.RunnerFactory(ctx, a, p)
+	} else {
+		r, err = runner.New(runner.Config{
+			AppName:           appName,
+			Agent:             a,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+		})
+	}
+	if err != nil {
+		return "", usageAccum{}, err
+	}
+
+	userMsg := &genai.Content{
+		Role:  genai.RoleUser,
+		Parts: []*genai.Part{{Text: input}},
+	}
+
+	var output string
+	var usage usageAccum
+	for ev, runErr := range r.Run(ctx, "user", "", userMsg, agent.RunConfig{}) {
+		if runErr != nil {
+			return "", usage, runErr
+		}
+		if ev == nil {
+			continue
+		}
+		um := eventUsage(ev)
+		usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
+		if !ev.LLMResponse.Partial && isFinal(ev) {
+			output = eventText(ev)
+		}
+	}
+	return output, usage, nil
+}
+
+// makeTransferTool creates a transfer_to_<target> function tool for graph edges.
+func makeTransferTool(targetKey string, handoffTarget *string, description string) tool.Tool {
+	wrapper := func(ctx agent.Context, args map[string]any) (map[string]any, error) {
+		*handoffTarget = targetKey
+		return map[string]any{"transferred": targetKey}, nil
+	}
+	t, err := functiontool.New(functiontool.Config{
+		Name:        "transfer_to_" + sanitizeName(targetKey),
+		Description: description,
+	}, wrapper)
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+// sanitizeName cleans a node key into a valid ADK agent name.
+func sanitizeName(key string) string {
+	var b strings.Builder
+	for _, ch := range key {
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			b.WriteRune(ch)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "agent"
+	}
+	return b.String()
+}
+
+// liveModel is a test-injectable model that always returns a canned response.
+type liveModel struct {
+	name string
+}
+
+func (m *liveModel) Name() string              { return m.name }
+func (m *liveModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (m *liveModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) func(func(*model.LLMResponse, error) bool) {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{
+			Content: &genai.Content{
+				Role:  "model",
+				Parts: []*genai.Part{{Text: "mock response"}},
+			},
+		}, nil)
+	}
+}
