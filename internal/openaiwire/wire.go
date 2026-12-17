@@ -148,18 +148,18 @@ func Usage(u responses.ResponseUsage) kitbase.SpanUsage {
 }
 
 // RunUsage sums token counts over a run's responses.
-type RunUsage struct{ Input, Output int64 }
+type RunUsage struct{ Input, Output, CacheRead int64 }
 
 // Add accumulates one response's usage.
 func (u *RunUsage) Add(x responses.ResponseUsage) {
 	u.Input += x.InputTokens
 	u.Output += x.OutputTokens
+	u.CacheRead += x.InputTokensDetails.CachedTokens
 }
 
-// Raw is the handler-result usage. It omits cache keys: OpenAI input already
-// includes them and handlerkit.ParseUsage would fold them in a second time.
+// Raw is the handler-result usage.
 func (u RunUsage) Raw() map[string]any {
-	return map[string]any{"input_tokens": float64(u.Input), "output_tokens": float64(u.Output)}
+	return kitbase.HandlerUsage(kitbase.SpanUsage{Input: float64(u.Input), Output: float64(u.Output), CacheRead: float64(u.CacheRead)})
 }
 
 // FinishReason derives a semconv finish reason; the Responses API reports a
