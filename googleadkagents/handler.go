@@ -286,7 +286,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	// conversation, not a flattened string.
 	userMsg, seedContents := splitSeedAndUser(p.Turns)
 	sessService := session.InMemoryService()
-	sessionID, err := seedSession(span.Context(), sessService, seedContents)
+	sessionID, err := seedSession(span.Context(), sessService, seedContents, "agent")
 	if err != nil {
 		span.Fail(err)
 		return "", usageAccum{}, false, fmt.Errorf("googleadkagents: session seed: %w", err)
@@ -714,8 +714,14 @@ func turnToContent(m aiserver.Message) *genai.Content {
 }
 
 // seedSession creates a session and appends seed events so the ADK runner
-// sees the prior conversation. Returns the session ID to pass to Run.
-func seedSession(ctx context.Context, svc session.Service, seed []*genai.Content) (string, error) {
+// sees the prior conversation. agentAuthor must match the LlmAgent Name
+// (handler: "agent"; graph: sanitizeName(node.Key)) so ADK keeps model
+// turns as prior assistant context instead of rewriting them as foreign text.
+// Returns the session ID to pass to Run.
+func seedSession(ctx context.Context, svc session.Service, seed []*genai.Content, agentAuthor string) (string, error) {
+	if agentAuthor == "" {
+		agentAuthor = "agent"
+	}
 	resp, err := svc.Create(ctx, &session.CreateRequest{
 		AppName:   appName,
 		UserID:    "user",
@@ -728,11 +734,8 @@ func seedSession(ctx context.Context, svc session.Service, seed []*genai.Content
 	for _, c := range seed {
 		ev := &session.Event{}
 		ev.LLMResponse.Content = c
-		// Set Author so the ADK session service attributes turns correctly;
-		// without it, the ADK rewrites assistant text as user context
-		// ("For context: [] said: ...").
 		if c.Role == "model" {
-			ev.Author = "agent"
+			ev.Author = agentAuthor
 		} else {
 			ev.Author = string(c.Role)
 		}

@@ -275,9 +275,13 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	if len(edges) > 0 {
 		instruction += routingSuffix
 	}
+	// Prompt-level outputFormat hint as a fallback when OutputSchema is ignored
+	// or combined poorly with tools.
+	instruction = kitbase.WithOutputFormat(instruction, cfg.OutputFormat)
 
+	agentName := sanitizeName(node.Key)
 	agentCfg := llmagent.Config{
-		Name:        sanitizeName(node.Key),
+		Name:        agentName,
 		Model:       m,
 		Instruction: instruction,
 		Tools:       nodeTools,
@@ -285,13 +289,9 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
 		agentCfg.GenerateContentConfig = gcc
 	}
-	// outputFormat: set native OutputSchema only when the node has no tools.
-	// Gemini does not reliably combine structured output with tool calling
-	// (including transfer_to_* handoffs).
-	if len(nodeTools) == 0 {
-		if os := buildOutputSchema(cfg.OutputFormat); os != nil {
-			agentCfg.OutputSchema = os
-		}
+	// ADK supports OutputSchema alongside tools; always set it when present.
+	if os := buildOutputSchema(cfg.OutputFormat); os != nil {
+		agentCfg.OutputSchema = os
 	}
 
 	a, err := llmagent.New(agentCfg)
@@ -318,7 +318,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	// conversation, not a flattened string.
 	userMsg, seedContents := splitSeedAndUser(p.Turns)
 	sessService := session.InMemoryService()
-	sessionID, err := seedSession(ctx, sessService, seedContents)
+	sessionID, err := seedSession(ctx, sessService, seedContents, agentName)
 	if err != nil {
 		span.Fail(err)
 		return "", usageAccum{}, fmt.Errorf("googleadkagents: session seed: %w", err)

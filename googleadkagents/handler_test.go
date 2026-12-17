@@ -734,7 +734,7 @@ func TestSeedAuthorReachesModel(t *testing.T) {
 		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "earlier question"}}},
 		{Role: "model", Parts: []*genai.Part{{Text: "earlier answer"}}},
 	}
-	sessionID, err := seedSession(bg, sessService, seed)
+	sessionID, err := seedSession(bg, sessService, seed, "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
