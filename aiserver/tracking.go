@@ -25,11 +25,14 @@ func track(event string, ctx ldcontext.Context, td TrackData, metric float64) {
 	if !ctx.IsDefined() { // no context, no tracking (an undefined context cannot be sent)
 		return
 	}
-	c, err := GetClient()
-	if err != nil {
+	c, epoch := clientAndEpoch()
+	if c == nil {
 		return
 	}
 	if td.extra != nil && td.extra.shadow {
+		if td.extra.epoch != 0 && td.extra.epoch != epoch {
+			return
+		}
 		event = bridge.ShadowEventKey(event)
 	}
 	b, _ := json.Marshal(td)
@@ -138,6 +141,7 @@ func (a execArgs) prepare() (TrackData, HandlerRequest, *trajectory.Recorder) {
 	}
 	if len(a.run.TrackData) > 0 || a.run.ShadowEvents {
 		td.extra = &extraTrackData{fields: maps.Clone(a.run.TrackData), shadow: a.run.ShadowEvents}
+		_, td.extra.epoch = clientAndEpoch()
 	}
 	rec := trajectory.NewRecorder()
 	exposed := make(map[string]bool, len(a.config.Tools))

@@ -146,6 +146,7 @@ func setClient(c LDClient) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	client = c
+	clientEpoch++
 }
 
 // InitWithClient installs a pre-initialized client (BYOC). Go has no
@@ -169,6 +170,17 @@ func InitWithClient(ctx context.Context, c LDClient, opts InitOptions) (LDClient
 	setClient(c)
 	flushReports(c)
 	return c, nil
+}
+
+// clientEpoch counts installed clients; stateMu guards it. A shadow event is
+// dropped when a later client has been installed since its run began.
+var clientEpoch uint64
+
+// clientAndEpoch returns the current client (nil if none) and its epoch.
+func clientAndEpoch() (LDClient, uint64) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return client, clientEpoch
 }
 
 // GetClient returns the singleton or an error if InitClient has not run.
@@ -432,4 +444,5 @@ func setClientForTest(c LDClient) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	client = c
+	clientEpoch++
 }

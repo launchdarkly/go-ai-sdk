@@ -169,6 +169,10 @@ type TrackData struct {
 type extraTrackData struct {
 	fields map[string]any
 	shadow bool // every event sent with this data goes on its bridge.ShadowEventKey
+	// epoch is the client epoch the run began under. A shadow event is dropped
+	// when a later client has been installed, so a shadow that Shutdown
+	// cancelled never reports to the client initialized after it.
+	epoch uint64
 }
 
 // ToolHandler is a value in a toolHandlers map: a ToolFunc or a NativeTool.
