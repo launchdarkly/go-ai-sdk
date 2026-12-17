@@ -272,12 +272,15 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	}
 
 	instruction := p.System
-	if len(edges) > 0 {
+	hasTransferEdges := len(edges) > 0
+	if hasTransferEdges {
 		instruction += routingSuffix
+	} else {
+		// Prompt-level outputFormat hint only on terminal nodes (no transfer
+		// edges). On transfer nodes the JSON-only prompt prevents handoff
+		// tool calls.
+		instruction = kitbase.WithOutputFormat(instruction, cfg.OutputFormat)
 	}
-	// Prompt-level outputFormat hint as a fallback when OutputSchema is ignored
-	// or combined poorly with tools.
-	instruction = kitbase.WithOutputFormat(instruction, cfg.OutputFormat)
 
 	agentName := sanitizeName(node.Key)
 	agentCfg := llmagent.Config{
@@ -289,9 +292,12 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
 		agentCfg.GenerateContentConfig = gcc
 	}
-	// ADK supports OutputSchema alongside tools; always set it when present.
-	if os := buildOutputSchema(cfg.OutputFormat); os != nil {
-		agentCfg.OutputSchema = os
+	// OutputSchema only on terminal nodes (no transfer edges); on transfer
+	// nodes it forces JSON-only finish and blocks handoff tool calls.
+	if !hasTransferEdges {
+		if os := buildOutputSchema(cfg.OutputFormat); os != nil {
+			agentCfg.OutputSchema = os
+		}
 	}
 
 	a, err := llmagent.New(agentCfg)

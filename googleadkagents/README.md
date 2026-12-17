@@ -73,6 +73,18 @@ agent per node with `transfer_to_<target>` tools for edges.
 
 This package is a nested Go module (`googleadkagents/go.mod`) with a
 `replace` directive pointing at the parent module during development.
-Release-please manages the `googleadkagents/vX.Y.Z` tag prefix; on first
-release the `replace` is removed and the parent dependency is pinned to a
-real version. Until then, `go get` requires the replace or a local checkout.
+Release-please manages the `googleadkagents/vX.Y.Z` tag prefix.
+
+**Important:** consumers' `go.mod` files ignore `replace` directives from
+dependencies, so the `replace` only works for local development. Before
+tagging a `googleadkagents/vX.Y.Z` release:
+
+1. Remove the `replace github.com/launchdarkly/go-ai-sdk => ..` directive
+   from `googleadkagents/go.mod`.
+2. Pin the `require github.com/launchdarkly/go-ai-sdk` line to a real
+   published root module tag (e.g. `v0.5.0`), not a pseudo-version.
+3. Run `go mod tidy` inside `googleadkagents/` to update `go.sum`.
+
+Until both steps are done, only local checkouts (with `replace`) or
+`go.work` workspaces can consume this module. `go get` from an external
+project will fail because the root module version does not resolve.

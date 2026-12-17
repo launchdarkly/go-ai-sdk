@@ -303,12 +303,18 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		streamingMode = agent.StreamingModeSSE
 	}
 
+	// Use a child context so we can cancel the runner before calling
+	// span.Abandon(), avoiding a race with after-model callbacks.
+	runCtx, runCancel := context.WithCancel(span.Context())
+	defer runCancel()
+
 	var lastText string
 	var streamed strings.Builder
 	var hadPartials bool
+	var consumerStopped bool
 
 	var turnHadPartials bool
-	for ev, runErr := range r.Run(span.Context(), "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
+	for ev, runErr := range r.Run(runCtx, "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
 			span.Fail(runErr)
 			return "", usage, false, runErr
@@ -336,8 +342,9 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		if ev.LLMResponse.Partial {
 			if text != "" && onText != nil {
 				if !onText(text) {
-					span.Abandon()
-					return "", usage, true, nil
+					consumerStopped = true
+					runCancel()
+					break
 				}
 			}
 			if text != "" {
@@ -354,14 +361,20 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			lastText = text
 			if onText != nil && !turnHadPartials {
 				if !onText(text) {
-					span.Abandon()
-					return "", usage, true, nil
+					consumerStopped = true
+					runCancel()
+					break
 				}
 				streamed.WriteString(text)
 				hadPartials = true
 			}
 		}
 		turnHadPartials = false
+	}
+
+	if consumerStopped {
+		span.Abandon()
+		return "", usage, true, nil
 	}
 
 	if onText != nil {
