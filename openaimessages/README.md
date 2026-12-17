@@ -159,5 +159,6 @@ Behavior:
   the handler cannot overwrite it. It applies to every request the client sends, including the
   follow-up tool turns that chain with `previous_response_id`, so `store: false` there breaks the
   tool loop.
-- Usage is returned as `input_tokens` / `output_tokens` summed over all turns. OpenAI's input count
-  already includes cached tokens.
+- Usage is `input_tokens` (uncached), `output_tokens` and, when OpenAI reports cached tokens,
+  `cache_read_input_tokens` and `cache_creation_input_tokens` (always 0), summed over all turns.
+  `handlerkit.ParseUsage` adds the cache back, so the reported input still equals OpenAI's count.

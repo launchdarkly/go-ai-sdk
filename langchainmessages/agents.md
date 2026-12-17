@@ -67,7 +67,8 @@ func LangChainMessages(ctx, configKey, userInput string, userCtx ldcontext.Conte
   Anthropic `InputTokens`/`OutputTokens`/`CacheReadInputTokens`/`CacheCreationInputTokens`
   (input is uncached; cache is folded in), OpenAI `PromptTokens`/`CompletionTokens`/
   `PromptCachedTokens` (input already includes cache), Bedrock `input_tokens`/`output_tokens`.
-  The handler returns `{input_tokens, output_tokens}` with cache-inclusive input.
+  The handler returns uncached `input_tokens`, `output_tokens` and, when any cache tokens exist,
+  `cache_read_input_tokens` and `cache_creation_input_tokens` (`kitbase.HandlerUsage`).
 - **Streaming** — `llms.WithStreamingFunc`; each text chunk is one `chunk` event. Breaking out
   of the iterator makes the callback return an error, which stops the provider stream, and the
   spans end as abandoned, ERROR with `error.type` `cancelled` (UNSET in a judge).

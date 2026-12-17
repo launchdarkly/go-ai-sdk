@@ -130,4 +130,6 @@ the connection.
   LD event from the native adapter.
 - **Streaming ignores `outputFormat`.** The streamed `done.output` is the concatenation of every
   text delta across turns, not a parsed object.
-- **Cached tokens are already in `input_tokens`.** Do not add them again.
+- **Return cached tokens as `cache_read_input_tokens` and take them out of `input_tokens`.** OpenAI's
+  input count includes them; `kitbase.HandlerUsage` does the subtraction. Returning the inclusive
+  input and the cache key together makes `handlerkit.ParseUsage` count the cache twice.
