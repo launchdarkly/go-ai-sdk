@@ -495,7 +495,7 @@ func TestStream(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(evs) != 3 || evs[0].Text != "do" || evs[1].Text != "ne" || evs[2].Type != "done" || *evs[2].Output != "done" ||
-			evs[2].Usage["input_tokens"] != 10.0 || evs[2].Usage["output_tokens"] != 3.0 {
+			evs[2].Usage["input_tokens"] != 6.0 || evs[2].Usage["cache_read_input_tokens"] != 4.0 || evs[2].Usage["output_tokens"] != 3.0 {
 			t.Fatalf("events = %+v", evs)
 		}
 		assertRoot(t, exp, "invoke_agent", 10, 3, 4, "done")

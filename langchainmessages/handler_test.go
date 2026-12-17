@@ -309,6 +309,25 @@ func TestToolConversion(t *testing.T) {
 }
 
 // tool loop and blocking-path telemetry.
+func TestReturnsCacheTokensBesideTheUncachedInput(t *testing.T) {
+	cached := scripted{resp: &llms.ContentResponse{Choices: []*llms.ContentChoice{{
+		Content: "done", StopReason: "end_turn",
+		GenerationInfo: map[string]any{"InputTokens": 12, "OutputTokens": 7, "CacheReadInputTokens": 900, "CacheCreationInputTokens": 88},
+	}}}}
+	h, _, _ := setup(t, cached)
+	res, err := h.Invoke(bg, aiserver.HandlerRequest{Config: instr("sys"), UserInput: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"input_tokens": 12.0, "output_tokens": 7.0, "cache_read_input_tokens": 900.0, "cache_creation_input_tokens": 88.0}
+	if !reflect.DeepEqual(res.Usage, want) {
+		t.Errorf("usage = %v", res.Usage)
+	}
+	if u := handlerkit.ParseUsage(res.Usage); u.Input != 1000 {
+		t.Errorf("parsed input = %v", u.Input)
+	}
+}
+
 func TestToolLoopAndTelemetry(t *testing.T) {
 	h, f, exp := setup(t, toolTurn("a", map[string]any{"city": "Paris"}), toolTurn("b", map[string]any{}), textTurn("final", 2, 3))
 	var calls []string
@@ -726,7 +745,7 @@ func TestDefaultModelRouting(t *testing.T) {
 		!reflect.DeepEqual(sent.ResponseFormat.JSONSchema.Schema, c.OutputFormat) { // the schema is sent verbatim
 		t.Errorf("openai request body = %s (err %v)", body, err)
 	}
-	if !reflect.DeepEqual(res.Output, map[string]any{"name": "Al"}) || res.Usage["input_tokens"] != float64(7) || res.Usage["output_tokens"] != float64(3) {
+	if !reflect.DeepEqual(res.Output, map[string]any{"name": "Al"}) || res.Usage["input_tokens"] != float64(5) || res.Usage["cache_read_input_tokens"] != float64(2) || res.Usage["output_tokens"] != float64(3) {
 		t.Errorf("openai result = %#v usage %v", res.Output, res.Usage)
 	}
 	chat := spansByName(exp)["chat gpt-4o"][0]

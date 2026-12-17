@@ -28,7 +28,7 @@ const (
 	// $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/langchainmessages"
 	// PackageVersion is this package's release version.
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.1.0" // x-release-please-version
 	// SpanName is the root span name for both the blocking and streaming paths.
 	SpanName = "invoke_agent"
 	// maxSteps bounds the tool loop; 10 matches the JavaScript handler.
@@ -169,7 +169,7 @@ type runResult struct {
 }
 
 func (r runResult) rawUsage() map[string]any {
-	return map[string]any{"input_tokens": r.usage.Input, "output_tokens": r.usage.Output}
+	return kitbase.HandlerUsage(r.usage)
 }
 
 // run is the tool loop shared by both paths; onText is nil when blocking.
