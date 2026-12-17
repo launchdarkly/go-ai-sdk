@@ -185,10 +185,28 @@ func GetClient() (LDClient, error) {
 // for it to record its cancelled failures, up to ctx's deadline and at most
 // 5 seconds, then flushes and closes the client and tracer provider.
 // Idempotent.
+//
+// A judge's or shadow's handler may call Shutdown, with its own ctx or
+// another: Shutdown does not wait for that handler's work, nor for other
+// handlers calling Shutdown at the same time, and cancels the caller's work
+// only once it is done. A handler is recognised by the goroutine the SDK
+// runs it on, so Shutdown called from an extra goroutine the handler
+// started waits for the handler's own work until the 5 second cap.
 func Shutdown(ctx context.Context) error {
+	self := callingWork()
+	if self != nil {
+		// Concurrent Shutdown callers that are background work do not wait
+		// for each other.
+		leave := enterShutdown(self)
+		defer leave()
+		// The caller's own work, and so ctx when it is that work's, is
+		// cancelled last, after the hooks and the tracer provider have used
+		// ctx.
+		defer self.cancel()
+	}
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
-	stopBackground(ctx)
+	stopBackground(ctx, self)
 	stateMu.Lock()
 	c, tp := client, tracerProvider
 	client, tracerProvider = nil, nil

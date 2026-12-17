@@ -8,6 +8,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // Only model settings in a served variation's parameters reach the caller:
@@ -364,16 +367,28 @@ func TestShutdownWithTheCallersOwnContextWaitsForOtherWork(t *testing.T) {
 	_, _ = rpB.Track(bg, "q", okCall("served"))
 	<-bStarted
 
+	// A batch span processor holding one span: Shutdown must shut it down,
+	// which flushes the span.
+	exp := tracetest.NewInMemoryExporter()
+	proc := &shutdownRecorder{SpanProcessor: sdktrace.NewBatchSpanProcessor(keepSpans{exp}, sdktrace.WithBatchTimeout(time.Hour))}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(proc))
+	_, span := tp.Tracer("probe").Start(bg, "buffered")
+	span.End()
+	stateMu.Lock()
+	tracerProvider = tp
+	stateMu.Unlock()
+
 	type seen struct {
 		errors, input, output int
 		aCancelled            bool
+		err                   error
 	}
 	got := make(chan seen, 1)
 	a := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
-		_ = Shutdown(ctx)
+		err := Shutdown(ctx)
 		got <- seen{
 			errors: len(d.events("$ld:ai-shadow:generation:error")), input: len(d.events("$ld:ai-shadow:tokens:input")),
-			output: len(d.events("$ld:ai-shadow:tokens:output")), aCancelled: ctx.Err() != nil,
+			output: len(d.events("$ld:ai-shadow:tokens:output")), aCancelled: ctx.Err() != nil, err: err,
 		}
 		return HandlerResult{Output: `{"score":0.8}`}, nil
 	}, nil, CaptureDefault)
@@ -389,6 +404,70 @@ func TestShutdownWithTheCallersOwnContextWaitsForOtherWork(t *testing.T) {
 	if !s.aCancelled {
 		t.Error("Shutdown returned without cancelling the caller's own work")
 	}
+	if s.err != nil {
+		t.Errorf("Shutdown(own ctx) = %v, want nil", s.err)
+	}
+	if !proc.wasShutdown() || len(exp.GetSpans()) != 1 {
+		t.Errorf("span processor shut down %v, %d spans flushed; want shut down with the buffered span", proc.wasShutdown(), len(exp.GetSpans()))
+	}
+}
+
+// keepSpans is an exporter whose Shutdown keeps the spans it was sent, so a
+// test can read them after the provider shut down.
+type keepSpans struct{ *tracetest.InMemoryExporter }
+
+func (keepSpans) Shutdown(context.Context) error { return nil }
+
+// shutdownRecorder records that its span processor was shut down.
+type shutdownRecorder struct {
+	sdktrace.SpanProcessor
+	mu   sync.Mutex
+	done bool
+}
+
+func (r *shutdownRecorder) Shutdown(ctx context.Context) error {
+	err := r.SpanProcessor.Shutdown(ctx)
+	r.mu.Lock()
+	r.done = err == nil
+	r.mu.Unlock()
+	return err
+}
+
+func (r *shutdownRecorder) wasShutdown() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.done
+}
+
+// Two background handlers that call Shutdown at the same time do not wait
+// for each other until the cap.
+func TestConcurrentShutdownsFromHandlersDoNotWaitForEachOther(t *testing.T) {
+	withResolveFake(t, judgedVariations())
+	defer func(d time.Duration) { backgroundShutdownWait = d }(backgroundShutdownWait)
+	backgroundShutdownWait = 3 * time.Second
+	var ready sync.WaitGroup
+	ready.Add(2)
+	took := make(chan time.Duration, 2)
+	judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+		ready.Done()
+		ready.Wait() // both handlers are running
+		start := time.Now()
+		_ = Shutdown(context.Background())
+		took <- time.Since(start)
+		return HandlerResult{Output: `{"score":0.8}`}, nil
+	}, nil, CaptureDefault)
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{judge}
+	rp, _ := ResolvePrompt(bg, args)
+	for range 2 {
+		_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+	}
+	for range 2 {
+		if d := <-took; d > time.Second {
+			t.Errorf("a concurrent Shutdown took %v", d)
+		}
+	}
+	backgroundRunning.Wait()
 }
 
 // A handler that ignores cancellation holds Shutdown only until the cap.
