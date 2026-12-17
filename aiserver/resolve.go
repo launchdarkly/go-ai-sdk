@@ -87,7 +87,8 @@ type ResolvePromptArgs struct {
 	Variables map[string]any
 	// Handlers run the served variation's judges and its shadow requests.
 	// The prompt form has no handler of its own, so without Handlers judges
-	// and shadows are skipped.
+	// and shadows are skipped, except those SkipJudges or SkipShadows hands
+	// to the application.
 	Handlers []*ProviderHandler
 	// SkipJudges runs no judge: each sampled JudgeTask goes to OnJudgeTask,
 	// for RunJudge, instead of running in the background. OnJudgeTask is then
@@ -165,8 +166,10 @@ type promptRun struct {
 //     line is logged once per variation version.
 //   - Another variation served: that variation's prompt (rendered with
 //     args.Variables and ldContext, converted to the code's shape), model,
-//     provider and parameters (merged key by key over the code's), tracked
-//     under that variation. A variation with empty or missing instructions
+//     provider and model settings (temperature, token limits and the like,
+//     merged key by key over the code's parameters; connection settings
+//     such as base_url or api_key are never handed back), tracked under
+//     that variation. A variation with empty or missing instructions
 //     and no messages keeps the code's prompt (so does one whose only
 //     messages are user or assistant turns, for an instruction string), with
 //     that variation's model, provider and parameters. Content that cannot
@@ -285,16 +288,58 @@ func mapVariation(args ResolvePromptArgs, cfg AiConfig, meta VariationMeta, run 
 			"configKey", args.Key, "variationKey", meta.VariationKey)
 	}
 	params := maps.Clone(args.Parameters)
-	if len(cfg.Model.Parameters) > 0 {
+	if served := servedParameters(cfg.Model.Parameters); len(served) > 0 {
 		if params == nil {
 			params = map[string]any{}
 		}
-		maps.Copy(params, cfg.Model.Parameters)
+		maps.Copy(params, served)
 	}
 	return &ResolvedPrompt{
 		Prompt: prompt, Model: cfg.Model.Name, Provider: cfg.Provider.Name, Parameters: params,
 		Source: ResolvedSourceVariation, VariationKey: meta.VariationKey, run: run,
 	}
+}
+
+// resolvedParameterKeys are the variation's model.parameters keys
+// ResolvePrompt hands back, for the application to pass to its own provider
+// call: model and run settings only, in the snake_case and camelCase
+// spellings the providers use. Credentials, endpoints, headers, timeouts,
+// retries and other connection or host settings are never on it, so a
+// variation cannot set them on the application's request.
+var resolvedParameterKeys = []string{
+	"temperature",
+	"top_p", "topP",
+	"top_k", "topK",
+	"max_tokens", "maxTokens",
+	"max_output_tokens", "maxOutputTokens",
+	"max_completion_tokens",
+	"stop", "stop_sequences", "stopSequences",
+	"seed",
+	"presence_penalty", "presencePenalty",
+	"frequency_penalty", "frequencyPenalty",
+	"reasoning_effort", "reasoningEffort",
+	"reasoning",
+	"thinking",
+	"verbosity",
+	"n",
+	"logprobs",
+	"top_logprobs",
+	"response_format",
+	"parallel_tool_calls",
+	"tool_choice",
+}
+
+// servedParameters is the variation's model parameters on
+// resolvedParameterKeys; every other key is dropped. A nil value counts as
+// unset.
+func servedParameters(params map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range resolvedParameterKeys {
+		if v, ok := params[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // parsePromptVariation parses the served variation for the prompt form. A
@@ -429,9 +474,9 @@ func copyPrompt(p Prompt) Prompt {
 // background (or go to OnJudgeTask with SkipJudges), then its sampled shadow
 // requests run (or go to OnShadowTask with SkipShadows), on input plus the
 // conversation history passed with History, if any; the resolved Prompt's
-// messages are never a shadow's history. Both start only once Track has recorded the run, just before
-// it returns. Shadows need
-// Handlers and a non-empty input. Shutdown cancels background work.
+// messages are never a shadow's history. Both start only once Track has
+// recorded the run, just before it returns. Shadows need a non-empty input,
+// and Handlers unless SkipShadows hands them off. Shutdown cancels background work.
 //
 // A call that returns an error is a failed run: $ld:ai:generation:error and
 // $ld:ai:duration:total once, the root span ERROR with error.type (the
@@ -581,7 +626,7 @@ func (r *promptRun) afterRun(ctx context.Context, input string, history []Messag
 		hasJudges = false
 	}
 	ja := judgeArgs{cfg: r.cfg, userCtx: r.args.Context, handlers: r.args.Handlers, userInput: input, output: read.text,
-		parentTD: td, existingClient: true, logErrors: true}
+		parentTD: td, existingClient: true, logErrors: true, deferred: r.args.SkipJudges}
 	if r.args.SkipJudges || !hasJudges {
 		if hasJudges {
 			tasks, _ := buildJudgeTasks(ctx, ja)
@@ -608,9 +653,11 @@ func (r *promptRun) dispatchShadows(ctx context.Context, input string, history [
 	if r.shadows == nil || r.shadows.shadows == nil {
 		return
 	}
-	if len(r.args.Handlers) == 0 || input == "" {
+	// Deferred shadows run later on the application's own handlers, so only
+	// shadows that run here need Handlers.
+	if input == "" || (len(r.args.Handlers) == 0 && !r.args.SkipShadows) {
 		logOnce(slog.LevelDebug, r.args.Key+"|shadows_skipped",
-			"Skipping shadow requests: a code-defined prompt runs them only with Handlers and a non-empty input to Track",
+			"Skipping shadow requests: a code-defined prompt runs them only with a non-empty input to Track, and Handlers unless SkipShadows hands them off",
 			"configKey", r.args.Key)
 		return
 	}
@@ -618,6 +665,7 @@ func (r *promptRun) dispatchShadows(ctx context.Context, input string, history [
 	tasks := cfg.shadowTasks(ctx, r.shadows, servedRun{
 		userInput: input, userCtx: r.args.Context, call: CallOptions{Variables: r.args.Variables, History: history},
 		runID: td.RunID, variation: r.meta.VariationKey, handlers: r.args.Handlers, timeout: r.timeout,
+		deferred: r.args.SkipShadows,
 	})
 	if !r.args.SkipShadows {
 		startShadows(ctx, tasks, r.args.Handlers)

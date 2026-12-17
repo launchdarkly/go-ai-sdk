@@ -186,6 +186,10 @@ type servedRun struct {
 	variation string // the served variation's key
 	handlers  []*ProviderHandler
 	timeout   time.Duration
+	// deferred selects tasks the application runs later with RunShadow and
+	// its own handlers, so a shadow with no matching handler here is still
+	// handed off.
+	deferred bool
 }
 
 // shadowTasks selects the sampled shadows of a successful served call.
@@ -354,7 +358,7 @@ func selectShadowTasks(ctx context.Context, configKey string, e *shadowEval, s s
 		if !ok {
 			continue
 		}
-		if shadowHandler(cfg, meta, s.handlers) == nil {
+		if !s.deferred && shadowHandler(cfg, meta, s.handlers) == nil {
 			sdkLogger().Debug("Skipping shadow request: no handler for its provider", "shadowRequestId", entry.id)
 			continue
 		}
