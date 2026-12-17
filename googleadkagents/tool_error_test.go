@@ -175,7 +175,7 @@ func TestErrorCodeMarksSpanError(t *testing.T) {
 	exp := tracer(t)
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			ev := &session.Event{}
 			ev.LLMResponse.ErrorCode = "SAFETY"
 			ev.LLMResponse.ErrorMessage = "blocked"

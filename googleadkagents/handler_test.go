@@ -451,7 +451,7 @@ func TestModelParametersEmpty(t *testing.T) {
 func TestStreamKeepsPostToolFinalText(t *testing.T) {
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return seqRunner{events: []*session.Event{
 				llmEvent("pre", true, 1, 1),
 				llmEvent("pre", false, 1, 1),    // end turn 1 (already streamed)
@@ -488,7 +488,7 @@ func TestStreamKeepsPostToolFinalText(t *testing.T) {
 func TestFailedRunKeepsUsage(t *testing.T) {
 	hh := &handler{opts: Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return seqRunner{
 				events:   []*session.Event{llmEvent("x", false, 7, 3)},
 				errAfter: errors.New("boom"),
@@ -587,7 +587,7 @@ func TestOutputFormatStreamingIgnored(t *testing.T) {
 func TestErrorCodeEventFailure(t *testing.T) {
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return seqRunner{events: []*session.Event{errorCodeEvent("SAFETY", "blocked by safety")}}, nil
 		},
 	})
@@ -694,7 +694,7 @@ func TestSplitSeedAndUserSingleTurn(t *testing.T) {
 func TestPartialEventsDoNotCountUsage(t *testing.T) {
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return seqRunner{events: []*session.Event{
 				llmEvent("chunk1", true, 999, 999), // partial — should NOT count
 				llmEvent("chunk2", true, 998, 998), // partial — should NOT count
@@ -796,7 +796,7 @@ func TestGraphErrorCodeCheck(t *testing.T) {
 		Context: user,
 		Handler: Options{
 			Model: m,
-			RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+			RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 				return seqRunner{events: []*session.Event{errorCodeEvent("SAFETY", "blocked")}}, nil
 			},
 		},

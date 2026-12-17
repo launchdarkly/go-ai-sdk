@@ -41,7 +41,7 @@ func TestCancelMidModel(t *testing.T) {
 
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return cancelRunner{before: []*session.Event{
 				llmEvent("partial", true, 1, 1),
 			}}, nil
@@ -76,7 +76,7 @@ func TestCancelMidTool(t *testing.T) {
 
 	h, err := newHandler(Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return cancelRunner{before: []*session.Event{
 				llmEvent("thinking", false, 2, 1),
 			}}, nil
@@ -160,7 +160,7 @@ func TestCancelAfterFirstEventKeepsUsage(t *testing.T) {
 
 	hh := &handler{opts: Options{
 		Model: newFakeModel("gemini-2.0-flash"),
-		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+		RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin, _ session.Service) (Runner, error) {
 			return cancelableSeqRunner{
 				events: []*session.Event{
 					llmEvent("first", false, 7, 3),

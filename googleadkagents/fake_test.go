@@ -118,15 +118,18 @@ func toolCallResponse(name, argsJSON string) *model.LLMResponse {
 
 // fakeRunnerFactory wraps a fakeModel in a real ADK runner with the given plugin.
 func fakeRunnerFactory(m model.LLM) RunnerFactory {
-	return func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+	return func(ctx context.Context, a agent.Agent, p *plugin.Plugin, ss session.Service) (Runner, error) {
 		plugins := []*plugin.Plugin{}
 		if p != nil {
 			plugins = append(plugins, p)
 		}
+		if ss == nil {
+			ss = session.InMemoryService()
+		}
 		r, err := runner.New(runner.Config{
 			AppName:           appName,
 			Agent:             a,
-			SessionService:    session.InMemoryService(),
+			SessionService:    ss,
 			AutoCreateSession: true,
 			PluginConfig: runner.PluginConfig{
 				Plugins: plugins,

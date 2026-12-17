@@ -82,9 +82,10 @@ var googleProviders = map[string]bool{
 
 func init() { handlerkit.RegisterAiSdkPackage(PackageName, PackageVersion) }
 
-// RunnerFactory builds a runner from an agent and a plugin. It is an
-// injectable seam so tests can replace the ADK runtime.
-type RunnerFactory func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error)
+// RunnerFactory builds a runner from an agent, plugin, and session service.
+// ss is the already-seeded session service; factories must use it so history
+// reaches the model (a fresh InMemoryService drops seeded turns).
+type RunnerFactory func(ctx context.Context, a agent.Agent, p *plugin.Plugin, ss session.Service) (Runner, error)
 
 // Runner abstracts the ADK runner for testability.
 type Runner interface {
@@ -203,14 +204,14 @@ func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, i
 // sessService is non-nil, it is used instead of a fresh InMemoryService (the
 // caller has already seeded the session on it).
 func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plugin, sessService ...session.Service) (Runner, error) {
-	if h.opts.RunnerFactory != nil {
-		return h.opts.RunnerFactory(ctx, a, p)
-	}
 	var ss session.Service
 	if len(sessService) > 0 && sessService[0] != nil {
 		ss = sessService[0]
 	} else {
 		ss = session.InMemoryService()
+	}
+	if h.opts.RunnerFactory != nil {
+		return h.opts.RunnerFactory(ctx, a, p, ss)
 	}
 	r, err := runner.New(runner.Config{
 		AppName:        appName,

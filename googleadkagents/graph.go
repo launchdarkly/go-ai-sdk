@@ -285,9 +285,13 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
 		agentCfg.GenerateContentConfig = gcc
 	}
-	// outputFormat: graph nodes are always blocking; set native OutputSchema.
-	if os := buildOutputSchema(cfg.OutputFormat); os != nil {
-		agentCfg.OutputSchema = os
+	// outputFormat: set native OutputSchema only when the node has no tools.
+	// Gemini does not reliably combine structured output with tool calling
+	// (including transfer_to_* handoffs).
+	if len(nodeTools) == 0 {
+		if os := buildOutputSchema(cfg.OutputFormat); os != nil {
+			agentCfg.OutputSchema = os
+		}
 	}
 
 	a, err := llmagent.New(agentCfg)
@@ -322,7 +326,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 
 	var r Runner
 	if g.opts.Handler.RunnerFactory != nil {
-		r, err = g.opts.Handler.RunnerFactory(ctx, a, adkPlugin)
+		r, err = g.opts.Handler.RunnerFactory(ctx, a, adkPlugin, sessService)
 	} else {
 		r, err = runner.New(runner.Config{
 			AppName:        appName,
