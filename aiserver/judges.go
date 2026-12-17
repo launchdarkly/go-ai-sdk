@@ -165,7 +165,7 @@ func runJudge(ctx context.Context, a judgeArgs, j JudgeRef, results map[string]J
 	return withJudgeEvaluation(ctx, j.Key, a.parentTD, func(ctx context.Context, record func(float64, string)) error {
 		res, err := executeAndTrack(ctx, execArgs{
 			configKey: j.Key, config: effective, meta: jmeta, value: jvalue, userCtx: a.userCtx, handler: h,
-			userInput: a.output, graphKey: a.graphKey, run: a.run,
+			userInput: a.output, graphKey: a.graphKey, run: a.run, epoch: parentEpoch(a.parentTD),
 			// input is always sent ("" when there is none), so a rubric's {{input}}
 			// never renders as the literal placeholder.
 			variables: map[string]any{"message_history": history, "response_to_evaluate": a.output, "input": a.userInput},
@@ -192,6 +192,15 @@ func runJudge(ctx context.Context, a judgeArgs, j JudgeRef, results map[string]J
 		}
 		return nil
 	})
+}
+
+// parentEpoch is the client epoch the graded run began under: 0 (take the
+// current one) when it carried no shadow marker.
+func parentEpoch(td TrackData) uint64 {
+	if td.extra == nil {
+		return 0
+	}
+	return td.extra.epoch
 }
 
 // recoverJudgePanic runs one judge's whole step. With recoverIt, a panic

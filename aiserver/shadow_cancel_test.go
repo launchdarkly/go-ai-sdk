@@ -154,3 +154,55 @@ func TestShutdownCancelledShadowTracksNothingOnTheNextClient(t *testing.T) {
 		}
 	}
 }
+
+// A shadow that is still running when Shutdown lands, and finishes only after
+// a new client is installed, tracks nothing on that client. RunShadow is not
+// cancelled by Shutdown, so the handler holds the run open until the new
+// client exists; no sleep or scheduling decides the order.
+func TestShadowInFlightAcrossShutdownTracksNothingOnTheNewClient(t *testing.T) {
+	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+	p := newPair()
+	started, release := make(chan struct{}), make(chan struct{})
+	slow := &aiserver.ProviderHandler{
+		ProvidesFor: aiserver.ProvidesFor{Provider: "Anthropic", Mode: aiserver.ModeMessages},
+		Invoke: func(context.Context, aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+			close(started)
+			<-release
+			return aiserver.HandlerResult{Usage: map[string]any{"input": 3, "output": 4}}, nil
+		},
+	}
+	handlers := []*aiserver.ProviderHandler{p.a.handler("OpenAI"), slow}
+	tasks := invokeAndWait(t, deferredConfig(handlers, time.Hour)).ShadowTasks
+	if len(tasks) != 1 {
+		t.Fatalf("tasks %d", len(tasks))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = aiserver.RunShadow(context.Background(), tasks[0], handlers)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shadow never started")
+	}
+	ctx := context.Background()
+	_ = aiserver.Shutdown(ctx)
+	next := &shadowLD{value: fallthroughPayload(), reason: ldreason.NewEvalReasonFallthrough()}
+	if _, err := aiserver.InitWithClient(ctx, next, aiserver.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shadow never finished")
+	}
+	next.mu.Lock()
+	defer next.mu.Unlock()
+	for _, e := range next.tracks {
+		if strings.HasPrefix(e.event, "$ld:ai-shadow:") {
+			t.Errorf("the new client received %s from a shadow that began under the old one", e.event)
+		}
+	}
+}
