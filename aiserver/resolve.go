@@ -87,8 +87,8 @@ type ResolvePromptArgs struct {
 	Variables map[string]any
 	// Handlers run the served variation's judges and its shadow requests.
 	// The prompt form has no handler of its own, so without Handlers judges
-	// and shadows are skipped, except those SkipJudges or SkipShadows hands
-	// to the application.
+	// and shadows are skipped, except judges SkipJudges hands to the
+	// application.
 	Handlers []*ProviderHandler
 	// SkipJudges runs no judge: each sampled JudgeTask goes to OnJudgeTask,
 	// for RunJudge, instead of running in the background. OnJudgeTask is then
@@ -97,7 +97,8 @@ type ResolvePromptArgs struct {
 	OnJudgeTask func(JudgeTask)
 	// SkipShadows runs no shadow request: each sampled ShadowTask goes to
 	// OnShadowTask, for RunShadow, instead of running in the background.
-	// OnShadowTask is then required; it must only enqueue the task.
+	// OnShadowTask and Handlers are then required; OnShadowTask must only
+	// enqueue the task.
 	SkipShadows  bool
 	OnShadowTask func(ShadowTask)
 	// ShadowTimeout bounds each shadow request's handler. Zero means 30
@@ -119,6 +120,8 @@ func (a ResolvePromptArgs) validate() error {
 		return errorf("ResolvePrompt: SkipJudges requires OnJudgeTask")
 	case a.SkipShadows && a.OnShadowTask == nil:
 		return errorf("ResolvePrompt: SkipShadows requires OnShadowTask")
+	case a.SkipShadows && len(a.Handlers) == 0:
+		return errorf("ResolvePrompt: SkipShadows requires Handlers")
 	case a.ShadowTimeout < 0:
 		return errorf("ResolvePrompt: ShadowTimeout must not be negative")
 	}
@@ -179,8 +182,8 @@ type promptRun struct {
 //     events; each condition is logged once per process and config key.
 //
 // The error is non-nil only for invalid arguments (an empty LinkedVariation,
-// both prompt shapes set, SkipJudges or SkipShadows without its callback, a
-// negative ShadowTimeout); the ResolvedPrompt returned with it is the code's
+// both prompt shapes set, SkipJudges or SkipShadows without its callback,
+// SkipShadows without Handlers, a negative ShadowTimeout); the ResolvedPrompt returned with it is the code's
 // fallback, safe to use. A LaunchDarkly condition never returns an error.
 // The LaunchDarkly client is initialized lazily, as for Config.
 func ResolvePrompt(ctx context.Context, args ResolvePromptArgs) (*ResolvedPrompt, error) {
@@ -485,8 +488,8 @@ func copyPrompt(p Prompt) Prompt {
 // conversation history passed with History, if any; the resolved Prompt's
 // messages are never a shadow's history. Without Handlers the judges are
 // skipped, with one warning per config key. Both start only once Track has
-// recorded the run, just before it returns. Shadows need a non-empty input,
-// and Handlers unless SkipShadows hands them off. Shutdown cancels
+// recorded the run, just before it returns. Shadows need Handlers and a
+// non-empty input. Shutdown cancels
 // background work and waits for it to record its cancelled failures.
 //
 // A call that returns an error is a failed run: $ld:ai:generation:error and
@@ -670,11 +673,9 @@ func (r *promptRun) dispatchShadows(ctx context.Context, input string, history [
 	if r.shadows == nil || r.shadows.shadows == nil {
 		return
 	}
-	// Deferred shadows run later on the application's own handlers, so only
-	// shadows that run here need Handlers.
-	if input == "" || (len(r.args.Handlers) == 0 && !r.args.SkipShadows) {
+	if len(r.args.Handlers) == 0 || input == "" {
 		logOnce(slog.LevelDebug, r.args.Key+"|shadows_skipped",
-			"Skipping shadow requests: a code-defined prompt runs them only with a non-empty input to Track, and Handlers unless SkipShadows hands them off",
+			"Skipping shadow requests: a code-defined prompt runs them only with Handlers and a non-empty input to Track",
 			"configKey", r.args.Key)
 		return
 	}

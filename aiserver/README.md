@@ -372,7 +372,7 @@ failures before it flushes the client.
 | Option | Meaning |
 | --- | --- |
 | `SkipJudges` + `OnJudgeTask` | Run no judge: each `JudgeTask` goes to `OnJudgeTask`, for `RunJudge`, with or without `Handlers`. The callback must only enqueue. `SkipJudges` without it is an error |
-| `SkipShadows` + `OnShadowTask` | Run no shadow: each `ShadowTask` goes to `OnShadowTask`, for `RunShadow`, with or without `Handlers` (a non-empty `input` is still needed). `SkipShadows` without it is an error |
+| `SkipShadows` + `OnShadowTask` | Run no shadow: each `ShadowTask` goes to `OnShadowTask`, for `RunShadow`, on a non-empty `input`. `SkipShadows` without `OnShadowTask`, or without `Handlers`, is an error |
 | `ShadowTimeout` | As for `Config`: zero means 30 seconds, negative is an error |
 | `Variables` | Render a served variation other than the linked one |
 | `CaptureContent` | Content capture for the run's spans |

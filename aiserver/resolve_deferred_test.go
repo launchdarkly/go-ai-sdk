@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,27 +94,25 @@ func TestResolvedPromptDeferredJudgesNeedNoHandlers(t *testing.T) {
 	}
 }
 
-// With shadows deferred, each sampled shadow is handed to OnShadowTask even
-// when no Handlers are passed; RunShadow runs it on the app's handlers.
-func TestResolvedPromptDeferredShadowsNeedNoHandlers(t *testing.T) {
+// Deferred shadows need Handlers: SkipShadows without them is an invalid
+// argument, and the code's fallback runs, untracked, with no task handed off.
+func TestResolvedPromptDeferredShadowsNeedHandlers(t *testing.T) {
 	d := withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
 	var tasks []ShadowTask
 	args := codeArgs()
 	args.SkipShadows = true
 	args.OnShadowTask = func(task ShadowTask) { tasks = append(tasks, task) }
-	rp, _ := ResolvePrompt(bg, args)
+	rp, err := ResolvePrompt(bg, args)
+	if err == nil || !strings.Contains(err.Error(), "SkipShadows requires Handlers") {
+		t.Fatalf("err = %v, want SkipShadows requires Handlers", err)
+	}
+	if rp == nil || rp.Source != ResolvedSourceFallback {
+		t.Fatalf("resolved %+v, want the code's fallback", rp)
+	}
 	_, _ = rp.Track(bg, "q", okCall("served"))
 	backgroundRunning.Wait()
-	if len(tasks) != 1 || tasks[0].UserInput != "q" {
-		t.Fatalf("tasks %+v, want the one shadow handed off", tasks)
-	}
-	b := &shadowStub{out: "shadow"}
-	res, err := RunShadow(bg, tasks[0], []*ProviderHandler{b.handler("Anthropic")})
-	if err != nil || res.Error != "" || b.count() != 1 {
-		t.Fatalf("RunShadow = %+v, %v", res, err)
-	}
-	if n := len(d.events("$ld:ai-shadow:generation:success")); n != 1 {
-		t.Errorf("%d shadow success events, want 1", n)
+	if len(tasks) != 0 || len(aiEvents(d.fakeLD)) != 0 {
+		t.Errorf("%d tasks, %d events; want none", len(tasks), len(aiEvents(d.fakeLD)))
 	}
 }
 
@@ -514,4 +513,53 @@ func TestShutdownFromInsideABackgroundShadowDoesNotWaitForItself(t *testing.T) {
 	if d := <-took; d >= shadowCancelGrace/2 {
 		t.Errorf("Shutdown inside the shadow took %v", d)
 	}
+}
+
+// A handler's Shutdown leaves the Shutdown callers before it releases the
+// lifecycle lock, so the next Shutdown to take the lock waits for that
+// handler's work instead of treating it as still blocked.
+func TestShutdownCallerLeavesBeforeReleasingTheLock(t *testing.T) {
+	withResolveFake(t, judgedVariations())
+	stillCaller := make(chan bool, 1)
+	proc := &lockProbe{SpanProcessor: sdktrace.NewSimpleSpanProcessor(tracetest.NewInMemoryExporter()), probe: func() {
+		// Runs inside the handler's Shutdown, under the lock: queue a
+		// locker that looks at the callers as soon as it gets the lock.
+		queued := make(chan struct{})
+		go func() {
+			close(queued)
+			lifecycleMu.Lock()
+			backgroundMu.Lock()
+			stillCaller <- len(shutdownCallers) > 0
+			backgroundMu.Unlock()
+			lifecycleMu.Unlock()
+		}()
+		<-queued
+		time.Sleep(20 * time.Millisecond) // the locker is blocked on the lock
+	}}
+	stateMu.Lock()
+	tracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(proc))
+	stateMu.Unlock()
+	judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		_ = Shutdown(ctx)
+		return HandlerResult{Output: `{"score":0.8}`}, nil
+	}, nil, CaptureDefault)
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{judge}
+	rp, _ := ResolvePrompt(bg, args)
+	_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+	if <-stillCaller {
+		t.Error("the next Shutdown got the lock while the handler was still listed as a Shutdown caller")
+	}
+	backgroundRunning.Wait()
+}
+
+// lockProbe runs probe when the provider shuts it down.
+type lockProbe struct {
+	sdktrace.SpanProcessor
+	probe func()
+}
+
+func (p *lockProbe) Shutdown(ctx context.Context) error {
+	p.probe()
+	return p.SpanProcessor.Shutdown(ctx)
 }

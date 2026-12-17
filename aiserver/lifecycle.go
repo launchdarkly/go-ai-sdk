@@ -194,18 +194,25 @@ func GetClient() (LDClient, error) {
 // started waits for the handler's own work until the 5 second cap.
 func Shutdown(ctx context.Context) error {
 	self := callingWork()
+	leave := func() {}
 	if self != nil {
 		// Concurrent Shutdown callers that are background work do not wait
 		// for each other.
-		leave := enterShutdown(self)
-		defer leave()
-		// The caller's own work, and so ctx when it is that work's, is
-		// cancelled last, after the hooks and the tracer provider have used
-		// ctx.
-		defer self.cancel()
+		leave = enterShutdown(self)
 	}
 	lifecycleMu.Lock()
-	defer lifecycleMu.Unlock()
+	defer func() {
+		// The caller's own work, and so ctx when it is that work's, is
+		// cancelled last, after the hooks and the tracer provider have used
+		// ctx. It leaves the Shutdown callers before the lock is released:
+		// a Shutdown that takes the lock next then waits for this work,
+		// which is no longer blocked.
+		leave()
+		if self != nil {
+			self.cancel()
+		}
+		lifecycleMu.Unlock()
+	}()
 	stopBackground(ctx, self)
 	stateMu.Lock()
 	c, tp := client, tracerProvider
