@@ -340,3 +340,99 @@ func TestRunJudgeCollapsesForThePickedHandlerOnly(t *testing.T) {
 		t.Errorf("a messages handler got messages %+v, instructions %q; want the messages kept", got.Config.Messages, got.Config.Instructions)
 	}
 }
+
+// Handlers A (a judge) and B (a shadow) both run in the background. A calls
+// Shutdown with its own context: Shutdown waits for B, so B's cancelled
+// failure and spent tokens are recorded before it returns, and only then
+// cancels A.
+func TestShutdownWithTheCallersOwnContextWaitsForOtherWork(t *testing.T) {
+	vars := judgedVariations()
+	vars["cfg-b"] = shadowedLinked()
+	d := withResolveFake(t, vars)
+
+	bStarted := make(chan struct{})
+	b := createHandler(ProvidesFor{"Anthropic", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		close(bStarted)
+		<-ctx.Done()
+		time.Sleep(100 * time.Millisecond) // B is slow to stop
+		return HandlerResult{Usage: map[string]any{"input": 3, "output": 4}}, ctx.Err()
+	}, nil, CaptureDefault)
+	argsB := codeArgs()
+	argsB.Key = "cfg-b"
+	argsB.Handlers = []*ProviderHandler{b}
+	rpB, _ := ResolvePrompt(bg, argsB)
+	_, _ = rpB.Track(bg, "q", okCall("served"))
+	<-bStarted
+
+	type seen struct {
+		errors, input, output int
+		aCancelled            bool
+	}
+	got := make(chan seen, 1)
+	a := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		_ = Shutdown(ctx)
+		got <- seen{
+			errors: len(d.events("$ld:ai-shadow:generation:error")), input: len(d.events("$ld:ai-shadow:tokens:input")),
+			output: len(d.events("$ld:ai-shadow:tokens:output")), aCancelled: ctx.Err() != nil,
+		}
+		return HandlerResult{Output: `{"score":0.8}`}, nil
+	}, nil, CaptureDefault)
+	argsA := codeArgs()
+	argsA.Handlers = []*ProviderHandler{a}
+	rpA, _ := ResolvePrompt(bg, argsA)
+	_, _ = rpA.Track(bg, "q", okCall(anthropicResponse()))
+	s := <-got
+	backgroundRunning.Wait()
+	if s.errors != 1 || s.input != 1 || s.output != 1 {
+		t.Errorf("when Shutdown returned: %d shadow errors, %d input and %d output token events; want one each", s.errors, s.input, s.output)
+	}
+	if !s.aCancelled {
+		t.Error("Shutdown returned without cancelling the caller's own work")
+	}
+}
+
+// A handler that ignores cancellation holds Shutdown only until the cap.
+func TestShutdownWaitIsCapped(t *testing.T) {
+	withResolveFake(t, judgedVariations())
+	defer func(d time.Duration) { backgroundShutdownWait = d }(backgroundShutdownWait)
+	backgroundShutdownWait = 200 * time.Millisecond
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	stubborn := createHandler(ProvidesFor{"Judge", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+		close(started)
+		<-release // ignores cancellation
+		return HandlerResult{Output: `{"score":0.8}`}, nil
+	}, nil, CaptureDefault)
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{stubborn}
+	rp, _ := ResolvePrompt(bg, args)
+	_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+	<-started
+	start := time.Now()
+	_ = Shutdown(bg)
+	if d := time.Since(start); d < backgroundShutdownWait || d > 2*time.Second {
+		t.Errorf("Shutdown took %v, want about the %v cap", d, backgroundShutdownWait)
+	}
+}
+
+// Shutdown called from a background shadow's handler, which runs on its own
+// goroutine, does not wait out the shadow's cancel grace for itself.
+func TestShutdownFromInsideABackgroundShadowDoesNotWaitForItself(t *testing.T) {
+	withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
+	took := make(chan time.Duration, 1)
+	b := createHandler(ProvidesFor{"Anthropic", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+		start := time.Now()
+		_ = Shutdown(context.Background())
+		took <- time.Since(start)
+		return HandlerResult{Output: "shadow"}, nil
+	}, nil, CaptureDefault)
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{b}
+	rp, _ := ResolvePrompt(bg, args)
+	_, _ = rp.Track(bg, "q", okCall("served"))
+	backgroundRunning.Wait()
+	if d := <-took; d >= shadowCancelGrace/2 {
+		t.Errorf("Shutdown inside the shadow took %v", d)
+	}
+}

@@ -240,28 +240,35 @@ func init() {
 }
 
 // backgroundShutdownWait caps how long Shutdown waits for cancelled
-// background work when its ctx has no earlier deadline, so a handler that
-// ignores cancellation cannot block Shutdown.
-const backgroundShutdownWait = 5 * time.Second
+// background work, so a handler that ignores cancellation cannot block
+// Shutdown. A variable so tests can shorten it.
+var backgroundShutdownWait = 5 * time.Second
 
 // stopBackground cancels all running background work and waits for it to
 // finish, up to ctx's deadline or backgroundShutdownWait, so each piece
 // records its cancelled failure and spent tokens while the client is still
-// set. Work started while it waits is cancelled and waited for too. Called
-// from inside background work (a judge's or shadow's handler, on its
-// goroutine or with its ctx), it cancels that work but does not wait for
-// it, since that work cannot finish until Shutdown returns. Shutdown runs it
-// before it clears and flushes the client.
+// set. Work started while it waits is cancelled and waited for too.
+//
+// Called from inside background work (a judge's or shadow's handler, on the
+// goroutine the SDK runs it on), it does not wait for that work, which
+// cannot finish until Shutdown returns, and cancels it only once the wait
+// is over, so a ctx of that work passed to Shutdown does not end the wait
+// early. Shutdown runs it before it clears and flushes the client.
 func stopBackground(ctx context.Context) {
-	self := callingWork(ctx)
+	self := callingWork()
 	limit := time.NewTimer(backgroundShutdownWait)
 	defer limit.Stop()
+	defer func() {
+		if self != nil {
+			self.cancel()
+		}
+	}()
 	for {
 		var pending []*bgWork
 		backgroundMu.Lock()
 		for w := range backgroundWork {
-			w.cancel()
 			if w != self {
+				w.cancel()
 				pending = append(pending, w)
 			}
 		}
@@ -269,9 +276,10 @@ func stopBackground(ctx context.Context) {
 		if len(pending) == 0 {
 			return
 		}
-		for _, w := range pending {
+		for i := 0; i < len(pending); {
 			select {
-			case <-w.done:
+			case <-pending[i].done:
+				i++
 			case <-ctx.Done():
 				sdkLogger().Warn("Shutdown stopped waiting for background AI work: its context ended", "error", ctx.Err())
 				return
@@ -283,12 +291,9 @@ func stopBackground(ctx context.Context) {
 	}
 }
 
-// callingWork is the background work the caller is part of, by ctx or by
-// goroutine, or nil.
-func callingWork(ctx context.Context) *bgWork {
-	if w, ok := ctx.Value(bgWorkKey{}).(*bgWork); ok {
-		return w
-	}
+// callingWork is the background work running on the calling goroutine, or
+// nil.
+func callingWork() *bgWork {
 	backgroundMu.Lock()
 	defer backgroundMu.Unlock()
 	return backgroundGoroutines[goroutineID()]
