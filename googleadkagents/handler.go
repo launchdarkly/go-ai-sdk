@@ -303,18 +303,16 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		streamingMode = agent.StreamingModeSSE
 	}
 
-	// Use a child context so we can cancel the runner before calling
-	// span.Abandon(), avoiding a race with after-model callbacks.
-	runCtx, runCancel := context.WithCancel(span.Context())
-	defer runCancel()
-
+	// Break out of the range first, then Abandon. Canceling the run context
+	// mid-loop lets in-flight callbacks FailChat/EndTool and remove child
+	// spans from the open set before Abandon can mark them abandoned.
 	var lastText string
 	var streamed strings.Builder
 	var hadPartials bool
 	var consumerStopped bool
 
 	var turnHadPartials bool
-	for ev, runErr := range r.Run(runCtx, "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
+	for ev, runErr := range r.Run(span.Context(), "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
 			span.Fail(runErr)
 			return "", usage, false, runErr
@@ -343,7 +341,6 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			if text != "" && onText != nil {
 				if !onText(text) {
 					consumerStopped = true
-					runCancel()
 					break
 				}
 			}
@@ -362,7 +359,6 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			if onText != nil && !turnHadPartials {
 				if !onText(text) {
 					consumerStopped = true
-					runCancel()
 					break
 				}
 				streamed.WriteString(text)
