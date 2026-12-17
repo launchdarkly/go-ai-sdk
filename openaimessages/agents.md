@@ -83,8 +83,9 @@ OTLP endpoint, service name), call `aiserver.InitWithClient` to bring your own L
 
 ## Common pitfalls
 
-- **Cached tokens are already in `input_tokens`.** Do not add `cached_tokens` to the input count
-  or return it as `cache_read_input_tokens`; `handlerkit.ParseUsage` would fold it in a second time.
+- **Return cached tokens as `cache_read_input_tokens` and take them out of `input_tokens`.** OpenAI's
+  input count includes them; `kitbase.HandlerUsage` does the subtraction. Returning the inclusive
+  input and the cache key together makes `handlerkit.ParseUsage` count the cache twice.
 - **Follow-up turns rely on `previous_response_id`** for the conversation; `tools` and
   `text.format` are re-sent each turn because the Responses API does not carry them over.
   `store` in `model.parameters`, including `store: false`, is not forwarded; the handler never

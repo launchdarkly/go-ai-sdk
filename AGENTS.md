@@ -56,8 +56,8 @@ which does not report usage; they report their own helper usage instead.
 A handler must: compose its prompt with `handlerkit.ComposePrompt`; offer only
 config tools that have a `ToolFunc` (`handlerkit.CallableTools`); run the tool loop and
 propagate tool errors; open its span tree with `handlerkit.StartHandlerRun`; return
-provider usage in a shape `handlerkit.ParseUsage` reads (cache buckets unfolded for
-Anthropic/Bedrock, cache-inclusive input for OpenAI/LangChain); and on
+provider usage in a shape `handlerkit.ParseUsage` reads (uncached `input_tokens` plus
+cache buckets, via `kitbase.HandlerUsage`; `ParseUsage` folds the cache back in once); and on
 streaming, yield `chunk` events then exactly one `done`, stopping cleanly when
 the consumer stops, through a callback wrapped with `Run.Consumer` so a panic in
 the consumer's loop body ends the spans as an abandonment. On a failed or abandoned turn, add the usage the provider
