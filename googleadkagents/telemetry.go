@@ -1,6 +1,7 @@
 package googleadkagents
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 
@@ -16,8 +17,7 @@ import (
 )
 
 // telemetryPlugin hooks into the ADK runner lifecycle to emit OTel spans
-// for model calls and tool calls, mirroring the Python handler's
-// LaunchDarklyTelemetryPlugin.
+// for model calls and tool calls.
 type telemetryPlugin struct {
 	cfg         aiserver.AiConfig
 	span        kitbase.Run
@@ -69,8 +69,14 @@ func (tp *telemetryPlugin) afterModel(_ agent.Context, resp *model.LLMResponse, 
 	}
 	if resp != nil && resp.Partial {
 		// SSE: after_model fires per chunk; keep the span open until the
-		// first non-partial response (§2.x.3).
+		// first non-partial response.
 		tp.chat = chat
+		return resp, nil
+	}
+	// ErrorCode events are model failures: fail the chat span so the
+	// invoke_agent span is not left OK when the run errors out.
+	if resp != nil && resp.ErrorCode != "" {
+		tp.span.FailChat(chat, fmt.Errorf("model error: %s: %s", resp.ErrorCode, resp.ErrorMessage))
 		return resp, nil
 	}
 	u, reason := spanUsageFromResponse(resp)

@@ -115,7 +115,7 @@ func resolve(t *testing.T, key string) *aiserver.GraphDefinition {
 	return def
 }
 
-// TestCycleGuard verifies that revisiting a node returns ErrGraphCycle (#7).
+// TestCycleGuard verifies that revisiting a node returns ErrGraphCycle.
 func TestCycleGuard(t *testing.T) {
 	m := newFakeModel("gemini-2.0-flash",
 		textResponse("first", 1, 1),  // node-a response (will trigger handoff via transfer tool)
@@ -193,7 +193,7 @@ func TestCycleGuardDirect(t *testing.T) {
 }
 
 // TestNilHandoffTarget verifies that a handoff to a non-existent node
-// returns an error instead of panicking (#8).
+// returns an error instead of panicking.
 func TestNilHandoffTarget(t *testing.T) {
 	ld := &fakeLD{
 		variations: map[string]map[string]any{

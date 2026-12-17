@@ -153,7 +153,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 	seed := history // root visit only
 
 	for current != nil {
-		// Cycle guard (#7): error if we revisit a node.
+		// Cycle guard: error if we revisit a node.
 		if visited[current.Key] {
 			return "", totalUsage, path, fmt.Errorf("%w: node %q already visited in path %v", ErrGraphCycle, current.Key, path)
 		}
@@ -178,7 +178,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		seed = nil
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
 
-		// Per-node duration (#12).
+		// Per-node duration.
 		if tracking {
 			aiserver.Track("$ld:ai:duration:total", userCtx, nodeTD, float64(time.Since(nodeStart).Milliseconds()))
 		}
@@ -192,7 +192,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		}
 		if tracking {
 			aiserver.Track("$ld:ai:generation:success", userCtx, nodeTD, 1)
-			// Per-node token events (#12).
+			// Per-node token events.
 			for event, v := range map[string]float64{
 				"$ld:ai:tokens:total":  float64(nodeUsage.total),
 				"$ld:ai:tokens:input":  float64(nodeUsage.input),
@@ -207,14 +207,14 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		lastOutput = nodeOutput
 		if handoffTarget != "" {
 			targetNode := def.GetNode(handoffTarget)
-			// Nil-check handoff target (#8): error instead of panic.
+			// Nil-check handoff target: error instead of panic.
 			if targetNode == nil {
 				if tracking {
 					handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_failure", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
 				}
 				return "", totalUsage, path, fmt.Errorf("googleadkagents: graph %q: handoff target %q not found", def.Key, handoffTarget)
 			}
-			// Handoff success tracked after target is confirmed valid (#11).
+			// Handoff success tracked after target is confirmed valid.
 			if tracking {
 				handlerkit.TrackGraphEvent("$ld:ai:graph:handoff_success", userCtx, graphTD, map[string]any{"sourceKey": current.Key, "targetKey": handoffTarget}, 1)
 			}
@@ -240,7 +240,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		return "", usageAccum{}, err
 	}
 
-	// Per-node telemetry: open a handler run span (#10).
+	// Per-node telemetry: open a handler run span.
 	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
 		Tracer:       PackageName,
 		System:       GenAISystem,
@@ -284,6 +284,10 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	}
 	if gcc := buildGenerateContentConfig(cfg.Model.Parameters); gcc != nil {
 		agentCfg.GenerateContentConfig = gcc
+	}
+	// outputFormat: graph nodes are always blocking; set native OutputSchema.
+	if os := buildOutputSchema(cfg.OutputFormat); os != nil {
+		agentCfg.OutputSchema = os
 	}
 
 	a, err := llmagent.New(agentCfg)

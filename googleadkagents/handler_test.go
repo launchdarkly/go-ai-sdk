@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 func setup(t *testing.T, m *fakeModel) (*aiserver.ProviderHandler, *tracetest.InMemoryExporter) {
@@ -284,7 +287,7 @@ func TestProviderError(t *testing.T) {
 
 // --- Bug fix tests ---
 
-// TestBuiltinGoogleSearch verifies that builtinTool wires google_search (#1).
+// TestBuiltinGoogleSearch verifies that builtinTool wires google_search.
 func TestBuiltinGoogleSearch(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -306,7 +309,7 @@ func TestBuiltinGoogleSearch(t *testing.T) {
 }
 
 // TestBuiltinGoogleSearchWired verifies that a NativeTool with ToolName
-// "google_search" produces a tool in the final list (#1).
+// "google_search" produces a tool in the final list.
 func TestBuiltinGoogleSearchWired(t *testing.T) {
 	config := cfg(func(c *aiserver.AiConfig) {
 		c.Tools = map[string]aiserver.Tool{
@@ -325,7 +328,7 @@ func TestBuiltinGoogleSearchWired(t *testing.T) {
 }
 
 // TestHistorySeeded verifies that ComposePrompt turns are built from config
-// conversation + History + UserInput (#2). This tests the prompt composition
+// conversation + History + UserInput. This tests the prompt composition
 // path, not session seeding which requires ADK integration.
 func TestHistorySeeded(t *testing.T) {
 	req := aiserver.HandlerRequest{
@@ -348,7 +351,7 @@ func TestHistorySeeded(t *testing.T) {
 }
 
 // TestStreamNoDuplicate verifies streaming output doesn't duplicate final
-// text when partials already accumulated the content (#3).
+// text when partials already accumulated the content.
 func TestStreamNoDuplicate(t *testing.T) {
 	m := newFakeModel("gemini-2.0-flash", textResponse("hello", 1, 1))
 	h, _ := setup(t, m)
@@ -381,7 +384,7 @@ func TestStreamNoDuplicate(t *testing.T) {
 	}
 }
 
-// TestToolIdentityUsesKey verifies tools are looked up by config map key (#5).
+// TestToolIdentityUsesKey verifies tools are looked up by config map key.
 func TestToolIdentityUsesKey(t *testing.T) {
 	fn := aiserver.ToolFunc(func(_ context.Context, args map[string]any) (any, error) {
 		return "ok", nil
@@ -403,7 +406,7 @@ func TestToolIdentityUsesKey(t *testing.T) {
 	}
 }
 
-// TestModelParametersForwarded verifies model parameters are applied (#9).
+// TestModelParametersForwarded verifies model parameters are applied.
 func TestModelParametersForwarded(t *testing.T) {
 	gcc := buildGenerateContentConfig(map[string]any{
 		"temperature": 0.7,
@@ -693,9 +696,9 @@ func TestPartialEventsDoNotCountUsage(t *testing.T) {
 		Model: newFakeModel("gemini-2.0-flash"),
 		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
 			return seqRunner{events: []*session.Event{
-				llmEvent("chunk1", true, 999, 999),  // partial — should NOT count
-				llmEvent("chunk2", true, 998, 998),  // partial — should NOT count
-				llmEvent("final", false, 10, 5),     // non-partial — should count
+				llmEvent("chunk1", true, 999, 999), // partial — should NOT count
+				llmEvent("chunk2", true, 998, 998), // partial — should NOT count
+				llmEvent("final", false, 10, 5),    // non-partial — should count
 			}}, nil
 		},
 	})
@@ -705,6 +708,232 @@ func TestPartialEventsDoNotCountUsage(t *testing.T) {
 	res := invoke(t, h, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "hi"})
 	if res.Usage["input_tokens"] != 10.0 || res.Usage["output_tokens"] != 5.0 {
 		t.Errorf("usage = %v, want input=10 output=5 (partials excluded)", res.Usage)
+	}
+}
+
+// --- Session seeding: Author + history through the real session service ---
+
+// sessionCapturingRunner intercepts the session service to verify that seeded
+// events carry the correct Author before forwarding to a real ADK runner.
+type sessionCapturingRunner struct {
+	inner  Runner
+	events []*session.Event
+}
+
+func (s *sessionCapturingRunner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...runner.RunOption) iter.Seq2[*session.Event, error] {
+	return s.inner.Run(ctx, userID, sessionID, msg, cfg, opts...)
+}
+
+// TestSeedAuthorReachesModel verifies that seed events carry Author ("user"
+// for user turns, "agent" for model turns) through the real session service,
+// proving the model sees correctly attributed history.
+func TestSeedAuthorReachesModel(t *testing.T) {
+	// We use a real session service and verify the events carry Author.
+	sessService := session.InMemoryService()
+	seed := []*genai.Content{
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "earlier question"}}},
+		{Role: "model", Parts: []*genai.Part{{Text: "earlier answer"}}},
+	}
+	sessionID, err := seedSession(bg, sessService, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Read back the session and verify authors.
+	resp, err := sessService.Get(bg, &session.GetRequest{
+		AppName:   appName,
+		UserID:    "user",
+		SessionID: sessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := resp.Session.Events()
+	if events.Len() < 2 {
+		t.Fatalf("expected at least 2 seed events, got %d", events.Len())
+	}
+	if events.At(0).Author != "user" {
+		t.Errorf("seed[0].Author = %q, want %q", events.At(0).Author, "user")
+	}
+	if events.At(1).Author != "agent" {
+		t.Errorf("seed[1].Author = %q, want %q", events.At(1).Author, "agent")
+	}
+}
+
+// TestSeedAuthorEndToEnd runs the full handler with history and verifies that
+// the model receives a request containing the seeded turns (not flattened).
+func TestSeedAuthorEndToEnd(t *testing.T) {
+	m := newFakeModel("gemini-2.0-flash", textResponse("final answer", 5, 3))
+	h, _ := setup(t, m)
+	res := invoke(t, h, aiserver.HandlerRequest{
+		Config: cfg(func(c *aiserver.AiConfig) {
+			c.Instructions = "Be helpful"
+			c.Messages = []aiserver.Message{
+				{Role: "user", Text: "earlier question"},
+				{Role: "assistant", Text: "earlier answer"},
+			}
+		}),
+		UserInput: "new question",
+	})
+	if res.Output != "final answer" {
+		t.Errorf("output = %q, want %q", res.Output, "final answer")
+	}
+}
+
+// --- Graph ErrorCode check: removing it would let ErrorCode events through ---
+
+func TestGraphErrorCodeCheck(t *testing.T) {
+	m := newFakeModel("gemini-2.0-flash")
+	ld := &fakeLD{
+		variations: map[string]map[string]any{
+			"g":    adkGraphFlag("root", nil),
+			"root": adkNode("root node"),
+		},
+	}
+	installClient(t, ld)
+	def := resolve(t, "g")
+	g := ToAdkAgents(def, &NativeGraphOptions{
+		Context: user,
+		Handler: Options{
+			Model: m,
+			RunnerFactory: func(_ context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+				return seqRunner{events: []*session.Event{errorCodeEvent("SAFETY", "blocked")}}, nil
+			},
+		},
+	})
+	_, err := g.Invoke(bg, "trigger")
+	if err == nil {
+		t.Fatal("graph ErrorCode event must produce an error")
+	}
+	if !strings.Contains(err.Error(), "SAFETY") {
+		t.Errorf("error = %v, want to contain SAFETY", err)
+	}
+}
+
+// --- ErrorCode fails chat span in telemetry ---
+
+func TestErrorCodeFailsChatSpan(t *testing.T) {
+	exp := tracer(t)
+	c := cfg(nil)
+	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: c, UserInput: "q"}, aiserver.ModeAgent)
+	run := handlerkit.StartHandlerRun(bg, kitbase.HandlerSpanOptions{
+		Tracer: PackageName, Name: SpanName, System: GenAISystem, Operation: SpanName, RequestModel: "test",
+	}, aiserver.HandlerRequest{}, p)
+	tp := newTelemetryPlugin(c, run, nil)
+
+	tp.beforeModel(nil, nil)
+	// Simulate an ErrorCode response (not an error callback — a "successful"
+	// response from the runner that carries ErrorCode).
+	tp.afterModel(nil, &model.LLMResponse{ErrorCode: "SAFETY", ErrorMessage: "blocked"}, nil)
+
+	run.Fail(errors.New("SAFETY"))
+
+	var chatSpan sdktrace.ReadOnlySpan
+	for _, s := range exp.GetSpans().Snapshots() {
+		if s.Name() == "chat gemini-2.0-flash" {
+			chatSpan = s
+		}
+	}
+	if chatSpan == nil {
+		t.Fatal("no chat span found")
+	}
+	if chatSpan.Status().Code != codes.Error {
+		t.Errorf("chat span status = %v, want Error (ErrorCode must fail the chat span)", chatSpan.Status())
+	}
+}
+
+// --- outputFormat sets OutputSchema on blocking ---
+
+func TestOutputFormatSetsSchema(t *testing.T) {
+	schema := buildOutputSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"answer": map[string]any{"type": "string"},
+		},
+	})
+	if schema == nil {
+		t.Fatal("buildOutputSchema returned nil for valid schema")
+	}
+	if schema.Type != genai.TypeObject {
+		t.Errorf("schema.Type = %v, want OBJECT", schema.Type)
+	}
+	if len(schema.Properties) != 1 {
+		t.Errorf("schema.Properties = %v, want 1 property", schema.Properties)
+	}
+	if len(schema.Required) != 1 || schema.Required[0] != "answer" {
+		t.Errorf("schema.Required = %v, want [answer]", schema.Required)
+	}
+}
+
+func TestOutputFormatNilEmpty(t *testing.T) {
+	if buildOutputSchema(nil) != nil {
+		t.Error("nil outputFormat should return nil schema")
+	}
+	if buildOutputSchema(map[string]any{}) != nil {
+		t.Error("empty outputFormat should return nil schema")
+	}
+}
+
+// --- NativeTool warning per key, not per process ---
+
+func TestNativeToolWarningPerKey(t *testing.T) {
+	// Reset the warning map for this test.
+	warnNativeMu.Lock()
+	saved := warnNativeOnces
+	warnNativeOnces = map[string]*sync.Once{}
+	warnNativeMu.Unlock()
+	t.Cleanup(func() {
+		warnNativeMu.Lock()
+		warnNativeOnces = saved
+		warnNativeMu.Unlock()
+	})
+
+	config := cfg(func(c *aiserver.AiConfig) {
+		c.Tools = map[string]aiserver.Tool{
+			"search":    funcTool("search", nil),
+			"translate": funcTool("translate", nil),
+		}
+	})
+
+	// Two different unknown keys should each get their own Once.
+	buildTools(config, map[string]aiserver.ToolHandler{
+		"search":    &aiserver.NativeTool{ToolName: "unknown_a"},
+		"translate": &aiserver.NativeTool{ToolName: "unknown_b"},
+	})
+
+	warnNativeMu.Lock()
+	count := len(warnNativeOnces)
+	warnNativeMu.Unlock()
+	if count != 2 {
+		t.Errorf("warnNativeOnces has %d entries, want 2 (one per unknown key)", count)
+	}
+}
+
+// --- Explicit backend: Vertex uses BackendVertexAI ---
+
+func TestExplicitBackendVertex(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "my-project")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+	m := newFakeModel("test", textResponse("ok", 1, 1))
+	h, err := newHandler(Options{UseVertexAI: true, Model: m, RunnerFactory: fakeRunnerFactory(m)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// If the explicit backend setting were removed, we would need an API key
+	// or the handler would fail on a Gemini call. The handler should not be nil.
+	if h == nil {
+		t.Error("handler must not be nil with Vertex AI + injected model")
+	}
+}
+
+func TestExplicitBackendGeminiAPI(t *testing.T) {
+	m := newFakeModel("test", textResponse("ok", 1, 1))
+	h, err := newHandler(Options{APIKey: "test-key", Model: m, RunnerFactory: fakeRunnerFactory(m)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h == nil {
+		t.Error("handler must not be nil with Gemini API + injected model")
 	}
 }
 

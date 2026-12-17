@@ -71,7 +71,8 @@ agent per node with `transfer_to_<target>` tools for edges.
 
 ## Nested module
 
-This package is a nested Go module (`go/googleadkagents/go.mod`) with a
-`replace` directive pointing at the parent `go/` module during development.
-Release-please manages the `googleadkagents/vX.Y.Z` tag prefix; on publish
-the parent dependency version is updated and the replace removed.
+This package is a nested Go module (`googleadkagents/go.mod`) with a
+`replace` directive pointing at the parent module during development.
+Release-please manages the `googleadkagents/vX.Y.Z` tag prefix; on first
+release the `replace` is removed and the parent dependency is pinned to a
+real version. Until then, `go get` requires the replace or a local checkout.

@@ -39,14 +39,15 @@ import (
 )
 
 var (
-	warnNativeOnce sync.Once
+	warnNativeMu    sync.Mutex
+	warnNativeOnces = map[string]*sync.Once{}
 )
 
 const (
 	// PackageName is this package's identity for $ld:ai:sdk:info and $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/googleadkagents"
 	// PackageVersion is this package's release version.
-	PackageVersion = "0.1.0" // x-release-please-version
+	PackageVersion = "0.0.0" // x-release-please-version
 	// SpanName is the root span name.
 	SpanName = "invoke_agent"
 	// GenAISystem is gen_ai.system on every span.
@@ -179,8 +180,9 @@ func servingProvider(providerName string) string {
 }
 
 // buildAgent constructs an ADK LlmAgent from the aiserver config, forwarding
-// allowlisted model parameters to GenerateContentConfig.
-func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, instruction string, m model.LLM) (agent.Agent, error) {
+// allowlisted model parameters to GenerateContentConfig. When outputSchema
+// is non-nil the agent uses native ADK structured output on the blocking path.
+func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, instruction string, m model.LLM, outputSchema *genai.Schema) (agent.Agent, error) {
 	tools := buildTools(req.Config, req.ToolHandlers)
 	agentCfg := llmagent.Config{
 		Name:        "agent",
@@ -190,6 +192,9 @@ func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, i
 	}
 	if gcc := buildGenerateContentConfig(req.Config.Model.Parameters); gcc != nil {
 		agentCfg.GenerateContentConfig = gcc
+	}
+	if outputSchema != nil {
+		agentCfg.OutputSchema = outputSchema
 	}
 	return llmagent.New(agentCfg)
 }
@@ -224,9 +229,13 @@ func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plug
 func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText func(string) bool) (output string, usage usageAccum, abandoned bool, err error) {
 	cfg := req.Config
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
-	// outputFormat: blocking path appends structured-output instructions;
-	// streaming ignores it, matching claudeagents.
+	// outputFormat: blocking path sets the agent's native OutputSchema
+	// (required props, additionalProperties false); streaming ignores it,
+	// matching claudeagents.
+	var outputSchema *genai.Schema
 	if onText == nil {
+		outputSchema = buildOutputSchema(cfg.OutputFormat)
+		// Also append a prompt-level instruction as a fallback hint.
 		p.System = kitbase.WithOutputFormat(p.System, cfg.OutputFormat)
 	}
 	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
@@ -263,7 +272,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		return "", usageAccum{}, false, fmt.Errorf("googleadkagents: plugin: %w", err)
 	}
 
-	a, err := h.buildAgent(span.Context(), req, p.System, m)
+	a, err := h.buildAgent(span.Context(), req, p.System, m, outputSchema)
 	if err != nil {
 		span.Fail(err)
 		return "", usageAccum{}, false, fmt.Errorf("googleadkagents: agent: %w", err)
@@ -446,13 +455,26 @@ func buildTools(cfg aiserver.AiConfig, handlers map[string]aiserver.ToolHandler)
 		if bt != nil {
 			tools = append(tools, bt)
 		} else {
-			warnNativeOnce.Do(func() {
-				log.Printf("googleadkagents: NativeTool %q (key %q) not found as an ADK built-in; skipping (further warnings suppressed)", nt.ToolName, key)
+			warnNativeOnceFor(key).Do(func() {
+				log.Printf("googleadkagents: NativeTool %q (key %q) not found as an ADK built-in; skipping", nt.ToolName, key)
 			})
 			_ = spec
 		}
 	}
 	return tools
+}
+
+// warnNativeOnceFor returns the sync.Once for a given tool key,
+// so each unknown NativeTool key warns exactly once.
+func warnNativeOnceFor(key string) *sync.Once {
+	warnNativeMu.Lock()
+	defer warnNativeMu.Unlock()
+	once, ok := warnNativeOnces[key]
+	if !ok {
+		once = &sync.Once{}
+		warnNativeOnces[key] = once
+	}
+	return once
 }
 
 // makeFunctionTool wraps a ToolFunc as an ADK FunctionTool, forwarding the
@@ -624,6 +646,41 @@ func stringSliceParam(params map[string]any, keys ...string) ([]string, bool) {
 	return nil, false
 }
 
+// --- OutputSchema ---
+
+// buildOutputSchema converts a variation's raw outputFormat (map[string]any
+// JSON Schema) into a *genai.Schema suitable for llmagent.Config.OutputSchema.
+// Returns nil when outputFormat is nil or empty. The schema root is always
+// type OBJECT with required listing every property key and no additional
+// properties, matching the OpenAI agents pattern.
+func buildOutputSchema(outputFormat map[string]any) *genai.Schema {
+	if len(outputFormat) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(outputFormat)
+	if err != nil {
+		return nil
+	}
+	var s genai.Schema
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil
+	}
+	s.Type = genai.TypeObject
+	// Ensure all property keys are listed in Required.
+	if len(s.Properties) > 0 {
+		seen := map[string]bool{}
+		for _, r := range s.Required {
+			seen[r] = true
+		}
+		for k := range s.Properties {
+			if !seen[k] {
+				s.Required = append(s.Required, k)
+			}
+		}
+	}
+	return &s
+}
+
 // --- Session seeding ---
 
 // splitSeedAndUser separates the composed prompt turns into seed content
@@ -670,6 +727,14 @@ func seedSession(ctx context.Context, svc session.Service, seed []*genai.Content
 	for _, c := range seed {
 		ev := &session.Event{}
 		ev.LLMResponse.Content = c
+		// Set Author so the ADK session service attributes turns correctly;
+		// without it, the ADK rewrites assistant text as user context
+		// ("For context: [] said: ...").
+		if c.Role == "model" {
+			ev.Author = "agent"
+		} else {
+			ev.Author = string(c.Role)
+		}
 		if err := svc.AppendEvent(ctx, sess, ev); err != nil {
 			return "", err
 		}

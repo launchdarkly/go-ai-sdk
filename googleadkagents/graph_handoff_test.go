@@ -145,7 +145,7 @@ func TestGraphNodePath(t *testing.T) {
 	)
 	ld := &fakeLD{
 		variations: map[string]map[string]any{
-			"g": adkGraphFlag("root", nil),
+			"g":    adkGraphFlag("root", nil),
 			"root": adkNode("root node"),
 		},
 	}
