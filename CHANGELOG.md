@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.1.0...v1.2.0) (2026-12-17)
+
+
+### Features
+
+* **evaluations:** report cache tokens in generation event usage ([#127](https://github.com/launchdarkly/go-ai-sdk/issues/127)) ([64707ee](https://github.com/launchdarkly/go-ai-sdk/commit/64707ee01ddba05d86474cd05c385d6f499a7ab3))
+
+
+### Bug Fixes
+
+* **aiserver:** track shadow events on the client that started them ([#130](https://github.com/launchdarkly/go-ai-sdk/issues/130)) ([d2bdb94](https://github.com/launchdarkly/go-ai-sdk/commit/d2bdb94e396a437fa7acf36529a44e858de4fd5c))
+
 ## [1.1.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.0.0...v1.1.0) (2026-12-15)
 
 
