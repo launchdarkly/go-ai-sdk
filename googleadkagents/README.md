@@ -57,6 +57,11 @@ The blocking path appends a structured-output instruction to the system prompt
 when `config.OutputFormat` is set. The streaming path ignores it, matching
 the claudeagents pattern.
 
+In a graph, `OutputSchema` and the prompt-level `WithOutputFormat` hint are
+applied only to **terminal nodes** (nodes with no outgoing edges). Transfer
+nodes skip both so the model is free to call a `transfer_to_*` tool instead
+of being forced into JSON-only output, matching the JavaScript SDK behaviour.
+
 ## History seeding
 
 Config messages and runtime history from `ComposePrompt` are seeded on the ADK

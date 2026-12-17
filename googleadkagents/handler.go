@@ -231,8 +231,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	cfg := req.Config
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
 	// outputFormat: blocking path sets the agent's native OutputSchema
-	// (required props, additionalProperties false); streaming ignores it,
-	// matching claudeagents.
+	// (all property keys required); streaming ignores it, matching claudeagents.
 	var outputSchema *genai.Schema
 	if onText == nil {
 		outputSchema = buildOutputSchema(cfg.OutputFormat)

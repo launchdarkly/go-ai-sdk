@@ -169,6 +169,72 @@ func TestToolSpanOverwriteSameCallID(t *testing.T) {
 	}
 }
 
+// TestTwoParallelSameToolOneFailing tests that two simultaneous calls to the
+// same tool name, one succeeding and one failing, produce two independent
+// spans with correct status when keyed by FunctionCallID. This exercises the
+// same path as the ADK runner (which passes agent.Context with a unique
+// FunctionCallID per call), but driven directly through the plugin callbacks
+// for determinism. The key assertion: the success span must NOT carry
+// error.type, which would happen if spans were keyed by name and the failure
+// stole the success span.
+func TestTwoParallelSameToolOneFailing(t *testing.T) {
+	exp := tracer(t)
+
+	c := cfg(nil)
+	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: c, UserInput: "q"}, aiserver.ModeAgent)
+	run := handlerkit.StartHandlerRun(bg, kitbase.HandlerSpanOptions{
+		Tracer: PackageName, Name: SpanName, System: GenAISystem, Operation: SpanName, RequestModel: "test",
+	}, aiserver.HandlerRequest{}, p)
+	tp := newTelemetryPlugin(c, run, nil)
+
+	sameTool := fakeTool{name: "calc"}
+
+	// Simulate two calls with distinct FunctionCallIDs via fakeAgentContext.
+	ctxA := &fakeAgentContext{callID: "call-A"}
+	ctxB := &fakeAgentContext{callID: "call-B"}
+
+	tp.beforeTool(ctxA, sameTool, map[string]any{"a": "1"})
+	tp.beforeTool(ctxB, sameTool, map[string]any{"a": "2"})
+
+	// Fail call-B, then succeed call-A.
+	tp.onToolError(ctxB, sameTool, nil, errors.New("calc overflow"))
+	tp.afterTool(ctxA, sameTool, nil, map[string]any{"result": "42"}, nil)
+
+	run.Finish("test", "done")
+
+	var successSpan, failSpan sdktrace.ReadOnlySpan
+	for _, s := range exp.GetSpans().Snapshots() {
+		if s.Name() == "execute_tool calc" {
+			a := attrs(s)
+			if _, hasErr := a["error.type"]; hasErr {
+				failSpan = s
+			} else {
+				successSpan = s
+			}
+		}
+	}
+	if successSpan == nil {
+		t.Fatal("missing success span for calc call-A")
+	}
+	if failSpan == nil {
+		t.Fatal("missing failure span for calc call-B")
+	}
+	if successSpan.Status().Code != codes.Ok {
+		t.Errorf("success span status = %v, want Ok", successSpan.Status())
+	}
+	if failSpan.Status().Code != codes.Error {
+		t.Errorf("failure span status = %v, want Error", failSpan.Status())
+	}
+}
+
+// fakeAgentContext implements agent.Context with a fixed FunctionCallID.
+type fakeAgentContext struct {
+	agent.Context
+	callID string
+}
+
+func (f *fakeAgentContext) FunctionCallID() string { return f.callID }
+
 // --- Integration-level ErrorCode marks span ERROR ---
 
 func TestErrorCodeMarksSpanError(t *testing.T) {

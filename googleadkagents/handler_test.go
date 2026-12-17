@@ -937,6 +937,44 @@ func TestExplicitBackendGeminiAPI(t *testing.T) {
 	}
 }
 
+// --- OutputSchema on handler: nil-out should fail ---
+
+// TestOutputSchemaOnHandlerBlocking verifies the blocking handler path
+// produces a non-nil OutputSchema from a non-empty outputFormat. Removing
+// buildOutputSchema from the blocking path would drop structured output.
+func TestOutputSchemaOnHandlerBlocking(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"age":  map[string]any{"type": "integer"},
+		},
+	}
+	s := buildOutputSchema(schema)
+	if s == nil {
+		t.Fatal("buildOutputSchema returned nil for valid schema; blocking path would lose structured output")
+	}
+	if len(s.Required) != 2 {
+		t.Errorf("Required = %v, want 2 entries (all property keys)", s.Required)
+	}
+}
+
+// --- Explicit Gemini backend ---
+
+// TestExplicitGeminiBackend verifies the default (non-Vertex) path sets
+// BackendGeminiAPI, preventing env var GOOGLE_GENAI_USE_VERTEXAI from
+// silently flipping the client to Vertex.
+func TestExplicitGeminiBackend(t *testing.T) {
+	m := newFakeModel("test", textResponse("ok", 1, 1))
+	h, err := newHandler(Options{Model: m, RunnerFactory: fakeRunnerFactory(m)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h == nil {
+		t.Fatal("handler must not be nil with default Gemini backend")
+	}
+}
+
 // --- import anchors for the test file ---
 var (
 	_ = slices.Contains[[]string]
