@@ -181,10 +181,14 @@ func GetClient() (LDClient, error) {
 	return client, nil
 }
 
-// Shutdown flushes and closes the client and tracer provider. Idempotent.
+// Shutdown cancels background work (judges and shadow requests) and waits
+// for it to record its cancelled failures, up to ctx's deadline and at most
+// 5 seconds, then flushes and closes the client and tracer provider.
+// Idempotent.
 func Shutdown(ctx context.Context) error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
+	stopBackground(ctx)
 	stateMu.Lock()
 	c, tp := client, tracerProvider
 	client, tracerProvider = nil, nil

@@ -296,7 +296,7 @@ resp, err := rp.Track(ctx, question, func(ctx context.Context) (any, error) {
 
 | Served | `ResolvePrompt` returns | `Track` records | Log (once per process and config key) |
 | --- | --- | --- | --- |
-| The linked variation (its key equals `LinkedVariation`, exactly), owned by code: `_ldMeta.managedInCode` is `true`, missing, or not a JSON boolean | The code's prompt, model, provider and parameters, unchanged and unrendered; `Source` is `ResolvedSourceLinked` | One run under the linked variation | Info when the code's prompt or model differs from the variation's, once per variation version |
+| The linked variation (its key equals `LinkedVariation`, exactly), owned by code: `_ldMeta.managedInCode` is `true`, missing, or not a JSON boolean | The code's prompt, model, provider and parameters, unchanged and unrendered (nil `Parameters` get the variation's model settings instead); `Source` is `ResolvedSourceLinked` | One run under the linked variation | Info when the code's prompt or model differs from the variation's, once per variation version |
 | The linked variation, owned by LaunchDarkly: `_ldMeta.managedInCode` is `false` (after `ldcli sync prompts detach`, or when a rule gives it to LaunchDarkly) | LaunchDarkly's content, mapped exactly as for another variation; `Source` is `ResolvedSourceVariation` and `VariationKey` is the linked key | One run under the linked variation, with no drift attribute | Info, once per variation version, naming the variation as owned by LaunchDarkly |
 | Another variation (an experiment arm, a guarded rollout's candidate); its `managedInCode` is not read | That variation's prompt, rendered with `Variables` and `ldContext` and converted to the code's shape; its model and provider; its model settings (temperature, token limits, stop sequences, reasoning and the like) merged key by key over the code's parameters; connection settings such as `base_url`, `api_key` or headers in the variation's parameters are never handed back. `Source` is `ResolvedSourceVariation` | One run under that variation | None |
 | A served variation (another, or LaunchDarkly-owned linked) whose content cannot be converted | The code's own values; `Source` is `ResolvedSourceFallback` | Nothing | Warning, once per variation key |
@@ -364,7 +364,10 @@ handler.
 After a successful run, the served variation's judges run in the background
 on `Handlers` (the prompt form has no handler of its own), and then its
 sampled shadow requests run, which also need a non-empty `input`. A failed
-run starts neither. `Shutdown` cancels background work.
+run starts neither. Without `Handlers` the judges are skipped (unless
+`SkipJudges` hands them to `OnJudgeTask`), with one warning per config key.
+`Shutdown` cancels background work and waits for it to record its cancelled
+failures before it flushes the client.
 
 | Option | Meaning |
 | --- | --- |
@@ -430,8 +433,9 @@ the timeout, no handler for the shadow's provider, a done `ctx`, no client after
 for a task that cannot run at all, such as a zero `ShadowTask`.
 
 Background shadows run in their own goroutine, detached from the caller's cancellation, and each
-one ends at its timeout. `Shutdown` cancels any that are still running, and a cancelled shadow
-records nothing. A shadow always runs as a plain invoke, even when the served call streamed, with
+one ends at its timeout. `Shutdown` cancels any that are still running and waits for them, up to its
+`ctx` deadline and at most 5 seconds, before it flushes the client: each cancelled shadow records
+its failure with `error.type` `cancelled` and the tokens it had spent. A shadow always runs as a plain invoke, even when the served call streamed, with
 no tools. Pass handlers for every provider your shadow variations use, since a shadow with no
 matching handler is skipped and logged at debug level.
 

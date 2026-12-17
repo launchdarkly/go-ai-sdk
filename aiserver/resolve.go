@@ -157,7 +157,8 @@ type promptRun struct {
 //
 //   - The linked variation served and owned by code (_ldMeta.managedInCode
 //     true, missing or not a boolean): the code's prompt, model and
-//     parameters, unchanged, tracked under the linked variation. When the
+//     parameters, unchanged (nil parameters get the variation's model
+//     settings), tracked under the linked variation. When the
 //     code and the variation differ, the run's root span carries
 //     launchdarkly.code.drift.
 //   - The linked variation served and owned by LaunchDarkly (managedInCode
@@ -238,9 +239,17 @@ func resolvePrompt(ctx context.Context, args ResolvePromptArgs) (out *ResolvedPr
 				"The code-defined prompt differs from its linked variation in LaunchDarkly; running the code's prompt",
 				"configKey", args.Key, "variationKey", meta.VariationKey, "version", meta.Version)
 		}
+		// Code that passes no parameters (nil) gets the linked variation's
+		// model settings.
+		params := maps.Clone(args.Parameters)
+		if params == nil {
+			if served := servedParameters(cfg.Model.Parameters); len(served) > 0 {
+				params = served
+			}
+		}
 		return &ResolvedPrompt{
 			Prompt: copyPrompt(args.Prompt), Model: args.Model, Provider: args.Provider,
-			Parameters: maps.Clone(args.Parameters), Source: ResolvedSourceLinked, VariationKey: meta.VariationKey, run: run,
+			Parameters: params, Source: ResolvedSourceLinked, VariationKey: meta.VariationKey, run: run,
 		}
 	}
 	if linked {
@@ -474,9 +483,11 @@ func copyPrompt(p Prompt) Prompt {
 // background (or go to OnJudgeTask with SkipJudges), then its sampled shadow
 // requests run (or go to OnShadowTask with SkipShadows), on input plus the
 // conversation history passed with History, if any; the resolved Prompt's
-// messages are never a shadow's history. Both start only once Track has
+// messages are never a shadow's history. Without Handlers the judges are
+// skipped, with one warning per config key. Both start only once Track has
 // recorded the run, just before it returns. Shadows need a non-empty input,
-// and Handlers unless SkipShadows hands them off. Shutdown cancels background work.
+// and Handlers unless SkipShadows hands them off. Shutdown cancels
+// background work and waits for it to record its cancelled failures.
 //
 // A call that returns an error is a failed run: $ld:ai:generation:error and
 // $ld:ai:duration:total once, the root span ERROR with error.type (the
@@ -627,6 +638,12 @@ func (r *promptRun) afterRun(ctx context.Context, input string, history []Messag
 	}
 	ja := judgeArgs{cfg: r.cfg, userCtx: r.args.Context, handlers: r.args.Handlers, userInput: input, output: read.text,
 		parentTD: td, existingClient: true, logErrors: true, deferred: r.args.SkipJudges}
+	if hasJudges && !r.args.SkipJudges && len(r.args.Handlers) == 0 {
+		logOnce(slog.LevelWarn, r.args.Key+"|judges_skipped",
+			"Skipping the code-defined prompt's judges: ResolvePrompt runs them only on Handlers, or hands them to OnJudgeTask with SkipJudges",
+			"configKey", r.args.Key)
+		hasJudges = false
+	}
 	if r.args.SkipJudges || !hasJudges {
 		if hasJudges {
 			tasks, _ := buildJudgeTasks(ctx, ja)

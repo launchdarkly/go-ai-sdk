@@ -221,10 +221,37 @@ var (
 
 func init() {
 	bridge.WaitShadows = backgroundRunning.Wait
-	bridge.OnShutdown(cancelBackground)
+	bridge.OnShutdown(cancelBackground) // anything started while Shutdown waited
 }
 
-// cancelBackground cancels all running background work. Shutdown runs it.
+// backgroundShutdownWait caps how long Shutdown waits for cancelled
+// background work when its ctx has no earlier deadline, so a handler that
+// ignores cancellation cannot block Shutdown.
+const backgroundShutdownWait = 5 * time.Second
+
+// stopBackground cancels all running background work and waits for it to
+// finish, up to ctx's deadline or backgroundShutdownWait, so each piece
+// records its cancelled failure and spent tokens while the client is still
+// set. Shutdown runs it before it clears and flushes the client.
+func stopBackground(ctx context.Context) {
+	cancelBackground(ctx)
+	done := make(chan struct{})
+	go func() {
+		backgroundRunning.Wait()
+		close(done)
+	}()
+	limit := time.NewTimer(backgroundShutdownWait)
+	defer limit.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		sdkLogger().Warn("Shutdown stopped waiting for background AI work: its context ended", "error", ctx.Err())
+	case <-limit.C:
+		sdkLogger().Warn("Shutdown stopped waiting for background AI work: it did not stop in time", "wait", backgroundShutdownWait)
+	}
+}
+
+// cancelBackground cancels all running background work.
 func cancelBackground(context.Context) {
 	backgroundMu.Lock()
 	defer backgroundMu.Unlock()
@@ -485,9 +512,9 @@ func shadowValue(cfg AiConfig, meta VariationMeta) ldvalue.Value {
 // withDeadline makes the handler fail with errShadowTimeout once timeout
 // passes, so the normal tracking path records the timeout once. A late
 // result's output is discarded, but its usage is kept as a failed call's
-// is. At the timeout it waits up to shadowCancelGrace for the handler to
-// return, so the tokens it spent are tracked. A shadow cancelled by Shutdown
-// returns at once and records nothing.
+// is. At the timeout, or when its ctx is cancelled (Shutdown cancels a
+// background shadow), it waits up to shadowCancelGrace for the handler to
+// return, so the tokens it spent are tracked beside the failure.
 func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 	invoke := func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
 		ctx, cancel := context.WithTimeoutCause(ctx, timeout, errShadowTimeout)
@@ -514,9 +541,6 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 			return o.res, o.err
 		case <-ctx.Done():
 			cause := context.Cause(ctx)
-			if !errors.Is(cause, errShadowTimeout) {
-				return HandlerResult{}, cause
-			}
 			grace := time.NewTimer(shadowCancelGrace)
 			defer grace.Stop()
 			select {

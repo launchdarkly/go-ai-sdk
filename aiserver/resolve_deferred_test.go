@@ -3,6 +3,7 @@ package aiserver
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sync"
 	"testing"
@@ -167,8 +168,8 @@ func TestResolvedPromptBackgroundJudgesOutliveTheCaller(t *testing.T) {
 			t.Errorf("scores %v, want the judge to finish after the request ended", scores)
 		}
 	})
-	t.Run("Shutdown cancels a running judge", func(t *testing.T) {
-		withResolveFake(t, judgedVariations())
+	t.Run("Shutdown cancels a running judge and waits for its failure", func(t *testing.T) {
+		d := withResolveFake(t, judgedVariations())
 		started := make(chan struct{})
 		cancelled := make(chan struct{})
 		judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
@@ -189,9 +190,78 @@ func TestResolvedPromptBackgroundJudgesOutliveTheCaller(t *testing.T) {
 		_ = Shutdown(bg)
 		select {
 		case <-cancelled:
-		case <-time.After(2 * time.Second):
-			t.Fatal("Shutdown did not cancel the running judge")
+		default:
+			t.Fatal("Shutdown returned before the running judge was cancelled")
 		}
-		backgroundRunning.Wait()
+		var failed []trackCall
+		for _, e := range d.events("$ld:ai:generation:error") {
+			if e.Data["configKey"] == judgeKey {
+				failed = append(failed, e)
+			}
+		}
+		if len(failed) != 1 {
+			t.Errorf("judge error events %v before Shutdown returned, want one", failed)
+		}
 	})
+	t.Run("Shutdown's wait is bounded by its context", func(t *testing.T) {
+		withResolveFake(t, judgedVariations())
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		stubborn := createHandler(ProvidesFor{"Judge", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+			close(started)
+			<-release // ignores cancellation
+			return HandlerResult{Output: `{"score":0.8}`}, nil
+		}, nil, CaptureDefault)
+		args := codeArgs()
+		args.Handlers = []*ProviderHandler{stubborn}
+		rp, _ := ResolvePrompt(bg, args)
+		_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+		<-started
+		ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_ = Shutdown(ctx)
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("Shutdown took %v with a 50ms context", d)
+		}
+	})
+}
+
+// On a linked run, code that passes no parameters gets the linked
+// variation's model settings, allowlisted; code that passes any keeps its own.
+func TestResolvePromptLinkedRunWithoutParametersGetsTheVariations(t *testing.T) {
+	withResolveFake(t, map[string]any{"cfg": linkedVariation(map[string]any{
+		"model": map[string]any{"name": "gpt-code", "parameters": map[string]any{"temperature": 0.9, "base_url": "https://x.example"}},
+	})})
+	args := codeArgs()
+	args.Parameters = nil
+	rp, _ := ResolvePrompt(bg, args)
+	if rp.Source != ResolvedSourceLinked || !reflect.DeepEqual(rp.Parameters, map[string]any{"temperature": 0.9}) {
+		t.Errorf("source %s parameters %v, want the variation's temperature only", rp.Source, rp.Parameters)
+	}
+	args.Parameters = map[string]any{}
+	if rp, _ = ResolvePrompt(bg, args); len(rp.Parameters) != 0 || rp.Parameters == nil {
+		t.Errorf("parameters %v, want the code's own empty map", rp.Parameters)
+	}
+}
+
+// Judges that would run in the background but have no Handlers are skipped
+// with one warning per config key.
+func TestResolvedPromptJudgesWithoutHandlersWarnOnce(t *testing.T) {
+	d := withResolveFake(t, judgedVariations())
+	logs := recordLogs(t)
+	rp, _ := ResolvePrompt(bg, codeArgs())
+	for range 2 {
+		if _, err := rp.Track(bg, "q", okCall(anthropicResponse())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backgroundRunning.Wait()
+	if n := logs.matching(slog.LevelWarn, "Skipping the code-defined prompt's judges"); n != 1 {
+		t.Errorf("warned %d times, want once", n)
+	}
+	if n := len(scoreEvents(d.fakeLD)); n != 0 {
+		t.Errorf("%d scores, want none", n)
+	}
 }
