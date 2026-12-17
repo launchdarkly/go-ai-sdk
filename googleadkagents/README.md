@@ -18,7 +18,7 @@ more specific handler is registered.
 
 | Provider | Model source |
 |---|---|
-| empty / Google / Gemini / Vertex / gcp.gemini | Gemini Developer API (or Vertex when `UseVertexAI`) |
+| empty / Google / Gemini / Vertex / gcp.gemini | Gemini Developer API (or Vertex when `UseVertexAI`); `BackendGeminiAPI` is set explicitly when not Vertex |
 | any other | Requires an injected `Options.Model`; no LiteLLM in Go ADK |
 
 ## Examples
@@ -42,7 +42,26 @@ res, err := aiserver.Config(aiserver.ConfigArgs{
 
 `gen_ai.system = "google_adk"`. `gen_ai.provider.name` is `gcp.gemini` for
 Google/Gemini/Vertex, `aws.bedrock` for Bedrock, else the provider name
-lowercased.
+lowercased. Tool spans are keyed by the ADK `FunctionCallID`, not by
+name+sequence, so concurrent same-name calls do not steal each other's spans.
+
+## Model parameters
+
+`temperature`, `top_p`, `top_k`, `stop_sequences` are forwarded directly.
+Max tokens priority: `max_output_tokens` > `max_completion_tokens` > `max_tokens`.
+`presence_penalty`, `frequency_penalty`, and `seed` are forwarded.
+
+## outputFormat
+
+The blocking path appends a structured-output instruction to the system prompt
+when `config.OutputFormat` is set. The streaming path ignores it, matching
+the claudeagents pattern.
+
+## History seeding
+
+Config messages and runtime history from `ComposePrompt` are seeded on the ADK
+session as individual events before the user message, so the model sees the full
+multi-turn conversation.
 
 ## Graph support
 
@@ -53,6 +72,6 @@ agent per node with `transfer_to_<target>` tools for edges.
 ## Nested module
 
 This package is a nested Go module (`go/googleadkagents/go.mod`) with a
-`replace` directive pointing at the parent `go/` module. This is by design
-per A.30 — the monorepo publishes the parent module; release tags for this
-sub-module are TBD.
+`replace` directive pointing at the parent `go/` module during development.
+Release-please manages the `googleadkagents/vX.Y.Z` tag prefix; on publish
+the parent dependency version is updated and the replace removed.

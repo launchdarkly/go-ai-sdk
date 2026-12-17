@@ -131,7 +131,7 @@
         "github.com/launchdarkly/go-ai-sdk/googleadkagents"
       ],
       "releases": {
-        "tag-prefix": "v"
+        "tag-prefix": "googleadkagents/v"
       },
       "features": {
         "aiAgentConfig": {

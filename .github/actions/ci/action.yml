@@ -35,3 +35,7 @@ runs:
     - name: Test
       shell: bash
       run: go test -race -shuffle=on ./...
+
+    - name: Test nested module (googleadkagents)
+      shell: bash
+      run: make test-nested

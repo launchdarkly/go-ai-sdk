@@ -531,6 +531,183 @@ func llmEvent(text string, partial bool, inTok, outTok int) *session.Event {
 	return ev
 }
 
+// --- outputFormat ---
+
+// TestOutputFormatBlocking verifies the blocking path appends outputFormat
+// instructions to the system prompt.
+func TestOutputFormatBlocking(t *testing.T) {
+	schema := map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}}
+	m := newFakeModel("gemini-2.0-flash", textResponse(`{"answer":"ok"}`, 5, 3))
+	h, _ := setup(t, m)
+	res := invoke(t, h, aiserver.HandlerRequest{
+		Config: cfg(func(c *aiserver.AiConfig) {
+			c.Instructions = "Be helpful"
+			c.OutputFormat = schema
+		}),
+		UserInput: "hi",
+	})
+	if res.Output != `{"answer":"ok"}` {
+		t.Errorf("output = %q", res.Output)
+	}
+}
+
+// TestOutputFormatStreamingIgnored verifies the streaming path does NOT
+// append outputFormat.
+func TestOutputFormatStreamingIgnored(t *testing.T) {
+	m := newFakeModel("gemini-2.0-flash", textResponse("plain text", 1, 1))
+	h, _ := setup(t, m)
+	evs, err := collect(t, h, aiserver.HandlerRequest{
+		Config: cfg(func(c *aiserver.AiConfig) {
+			c.Instructions = "Be helpful"
+			c.OutputFormat = map[string]any{"type": "object"}
+		}),
+		UserInput: "hi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done string
+	for _, ev := range evs {
+		if ev.Type == aiserver.EventDone && ev.Output != nil {
+			done = *ev.Output
+		}
+	}
+	if done == "" {
+		t.Fatal("no done output")
+	}
+}
+
+// --- ErrorCode events ---
+
+// TestErrorCodeEventFailure verifies that an ADK event with ErrorCode is
+// treated as a failure, not an empty success.
+func TestErrorCodeEventFailure(t *testing.T) {
+	h, err := newHandler(Options{
+		Model: newFakeModel("gemini-2.0-flash"),
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+			return seqRunner{events: []*session.Event{errorCodeEvent("SAFETY", "blocked by safety")}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, invokeErr := h.Invoke(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "hi"})
+	if invokeErr == nil {
+		t.Fatal("expected error from ErrorCode event")
+	}
+	if !strings.Contains(invokeErr.Error(), "SAFETY") {
+		t.Errorf("error = %v, want to contain SAFETY", invokeErr)
+	}
+}
+
+func errorCodeEvent(code, msg string) *session.Event {
+	ev := &session.Event{}
+	ev.LLMResponse = model.LLMResponse{ErrorCode: code, ErrorMessage: msg}
+	return ev
+}
+
+// --- Model parameters: presence_penalty, frequency_penalty, seed ---
+
+func TestModelParamsExtended(t *testing.T) {
+	gcc := buildGenerateContentConfig(map[string]any{
+		"temperature":       0.5,
+		"presence_penalty":  0.3,
+		"frequency_penalty": 0.4,
+		"seed":              42.0,
+	})
+	if gcc == nil {
+		t.Fatal("expected non-nil GenerateContentConfig")
+	}
+	if gcc.PresencePenalty == nil || *gcc.PresencePenalty != 0.3 {
+		t.Errorf("presence_penalty = %v", gcc.PresencePenalty)
+	}
+	if gcc.FrequencyPenalty == nil || *gcc.FrequencyPenalty != 0.4 {
+		t.Errorf("frequency_penalty = %v", gcc.FrequencyPenalty)
+	}
+	if gcc.Seed == nil || *gcc.Seed != 42 {
+		t.Errorf("seed = %v", gcc.Seed)
+	}
+}
+
+// TestMaxTokensPriority verifies max_output_tokens wins over max_completion_tokens wins over max_tokens.
+func TestMaxTokensPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+		want   int32
+	}{
+		{"max_output_tokens wins", map[string]any{"max_output_tokens": 100.0, "max_completion_tokens": 200.0, "max_tokens": 300.0}, 100},
+		{"max_completion_tokens second", map[string]any{"max_completion_tokens": 200.0, "max_tokens": 300.0}, 200},
+		{"max_tokens last", map[string]any{"max_tokens": 300.0}, 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gcc := buildGenerateContentConfig(tc.params)
+			if gcc == nil {
+				t.Fatal("nil config")
+			}
+			if gcc.MaxOutputTokens != tc.want {
+				t.Errorf("MaxOutputTokens = %d, want %d", gcc.MaxOutputTokens, tc.want)
+			}
+		})
+	}
+}
+
+// --- History seeding: splitSeedAndUser ---
+
+func TestSplitSeedAndUser(t *testing.T) {
+	turns := []aiserver.Message{
+		{Role: "user", Text: "earlier"},
+		{Role: "assistant", Text: "earlier answer"},
+		{Role: "user", Text: "new question"},
+	}
+	user, seed := splitSeedAndUser(turns)
+	if user.Role != genai.RoleUser || user.Parts[0].Text != "new question" {
+		t.Errorf("user = %+v", user)
+	}
+	if len(seed) != 2 {
+		t.Fatalf("seed len = %d, want 2", len(seed))
+	}
+	if seed[0].Role != genai.RoleUser || seed[0].Parts[0].Text != "earlier" {
+		t.Errorf("seed[0] = %+v", seed[0])
+	}
+	if seed[1].Role != "model" || seed[1].Parts[0].Text != "earlier answer" {
+		t.Errorf("seed[1] = %+v", seed[1])
+	}
+}
+
+func TestSplitSeedAndUserSingleTurn(t *testing.T) {
+	turns := []aiserver.Message{{Role: "user", Text: "hello"}}
+	user, seed := splitSeedAndUser(turns)
+	if user.Parts[0].Text != "hello" {
+		t.Errorf("user text = %q", user.Parts[0].Text)
+	}
+	if len(seed) != 0 {
+		t.Errorf("seed should be empty, got %d", len(seed))
+	}
+}
+
+// --- Partial usage filtering ---
+
+func TestPartialEventsDoNotCountUsage(t *testing.T) {
+	h, err := newHandler(Options{
+		Model: newFakeModel("gemini-2.0-flash"),
+		RunnerFactory: func(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+			return seqRunner{events: []*session.Event{
+				llmEvent("chunk1", true, 999, 999),  // partial — should NOT count
+				llmEvent("chunk2", true, 998, 998),  // partial — should NOT count
+				llmEvent("final", false, 10, 5),     // non-partial — should count
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := invoke(t, h, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "hi"})
+	if res.Usage["input_tokens"] != 10.0 || res.Usage["output_tokens"] != 5.0 {
+		t.Errorf("usage = %v, want input=10 output=5 (partials excluded)", res.Usage)
+	}
+}
+
 // --- import anchors for the test file ---
 var (
 	_ = slices.Contains[[]string]

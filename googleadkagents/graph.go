@@ -171,9 +171,10 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		}
 
 		nodeStart := time.Now()
+		nodeCtx, spent := handlerkit.WithCallScope(ctx)
 
 		handoffTarget := ""
-		nodeOutput, nodeUsage, err := g.runNode(ctx, current, currentInput, variables, seed, handlers, &handoffTarget)
+		nodeOutput, nodeUsage, err := g.runNode(nodeCtx, current, currentInput, variables, seed, handlers, &handoffTarget)
 		seed = nil
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
 
@@ -185,6 +186,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		if err != nil {
 			if tracking {
 				aiserver.Track("$ld:ai:generation:error", userCtx, nodeTD, 1)
+				handlerkit.TrackTokens(userCtx, nodeTD, spent())
 			}
 			return "", totalUsage, path, err
 		}
@@ -304,16 +306,25 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		return "", usageAccum{}, err
 	}
 
+	// Seed history turns on the session so the model sees the full
+	// conversation, not a flattened string.
+	userMsg, seedContents := splitSeedAndUser(p.Turns)
+	sessService := session.InMemoryService()
+	sessionID, err := seedSession(ctx, sessService, seedContents)
+	if err != nil {
+		span.Fail(err)
+		return "", usageAccum{}, fmt.Errorf("googleadkagents: session seed: %w", err)
+	}
+
 	var r Runner
 	if g.opts.Handler.RunnerFactory != nil {
 		r, err = g.opts.Handler.RunnerFactory(ctx, a, adkPlugin)
 	} else {
 		r, err = runner.New(runner.Config{
-			AppName:           appName,
-			Agent:             a,
-			SessionService:    session.InMemoryService(),
-			AutoCreateSession: true,
-			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{adkPlugin}},
+			AppName:        appName,
+			Agent:          a,
+			SessionService: sessService,
+			PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{adkPlugin}},
 		})
 	}
 	if err != nil {
@@ -321,29 +332,9 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		return "", usageAccum{}, err
 	}
 
-	// ponytail: fold text history into the user turn; full session seeding when multimodal history matters.
-	userText := input
-	if len(history) > 0 {
-		var b strings.Builder
-		for _, msg := range history {
-			if t := handlerkit.ContentText(msg); t != "" {
-				b.WriteString(msg.Role)
-				b.WriteString(": ")
-				b.WriteString(t)
-				b.WriteByte('\n')
-			}
-		}
-		b.WriteString(input)
-		userText = b.String()
-	}
-	userMsg := &genai.Content{
-		Role:  genai.RoleUser,
-		Parts: []*genai.Part{{Text: userText}},
-	}
-
 	var output string
 	var usage usageAccum
-	for ev, runErr := range r.Run(ctx, "user", "", userMsg, agent.RunConfig{}) {
+	for ev, runErr := range r.Run(ctx, "user", sessionID, userMsg, agent.RunConfig{}) {
 		if runErr != nil {
 			span.Fail(runErr)
 			return "", usage, runErr
@@ -351,8 +342,17 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		if ev == nil {
 			continue
 		}
-		um := eventUsage(ev)
-		usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
+		// ErrorCode events are failures.
+		if ev.LLMResponse.ErrorCode != "" {
+			runErr = fmt.Errorf("googleadkagents: model error: %s: %s", ev.LLMResponse.ErrorCode, ev.LLMResponse.ErrorMessage)
+			span.Fail(runErr)
+			return "", usage, runErr
+		}
+		// Only accumulate usage from non-partial events.
+		if !ev.LLMResponse.Partial {
+			um := eventUsage(ev)
+			usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
+		}
 		if !ev.LLMResponse.Partial && isFinal(ev) {
 			text := eventText(ev)
 			if text != "" {

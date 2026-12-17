@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
@@ -35,6 +36,10 @@ import (
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 	"github.com/launchdarkly/go-ai-sdk/internal/sdkapi"
+)
+
+var (
+	warnNativeOnce sync.Once
 )
 
 const (
@@ -152,9 +157,11 @@ func (h *handler) resolveModel(ctx context.Context, cfg aiserver.AiConfig) (mode
 		clientCfg.Backend = genai.BackendVertexAI
 		clientCfg.Project = h.opts.Project
 		clientCfg.Location = h.opts.Location
-	} else if h.opts.APIKey != "" {
-		clientCfg.APIKey = h.opts.APIKey
+	} else {
 		clientCfg.Backend = genai.BackendGeminiAPI
+		if h.opts.APIKey != "" {
+			clientCfg.APIKey = h.opts.APIKey
+		}
 	}
 	return gemini.NewModel(ctx, modelName, clientCfg)
 }
@@ -187,16 +194,23 @@ func (h *handler) buildAgent(ctx context.Context, req aiserver.HandlerRequest, i
 	return llmagent.New(agentCfg)
 }
 
-// buildRunner creates the ADK runner with the telemetry plugin.
-func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plugin) (Runner, error) {
+// buildRunner creates the ADK runner with the telemetry plugin. When
+// sessService is non-nil, it is used instead of a fresh InMemoryService (the
+// caller has already seeded the session on it).
+func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plugin, sessService ...session.Service) (Runner, error) {
 	if h.opts.RunnerFactory != nil {
 		return h.opts.RunnerFactory(ctx, a, p)
 	}
+	var ss session.Service
+	if len(sessService) > 0 && sessService[0] != nil {
+		ss = sessService[0]
+	} else {
+		ss = session.InMemoryService()
+	}
 	r, err := runner.New(runner.Config{
-		AppName:           appName,
-		Agent:             a,
-		SessionService:    session.InMemoryService(),
-		AutoCreateSession: true,
+		AppName:        appName,
+		Agent:          a,
+		SessionService: ss,
 		PluginConfig: runner.PluginConfig{
 			Plugins: []*plugin.Plugin{p},
 		},
@@ -210,6 +224,11 @@ func (h *handler) buildRunner(ctx context.Context, a agent.Agent, p *plugin.Plug
 func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText func(string) bool) (output string, usage usageAccum, abandoned bool, err error) {
 	cfg := req.Config
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
+	// outputFormat: blocking path appends structured-output instructions;
+	// streaming ignores it, matching claudeagents.
+	if onText == nil {
+		p.System = kitbase.WithOutputFormat(p.System, cfg.OutputFormat)
+	}
 	span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
 		Tracer:       PackageName,
 		Name:         SpanName,
@@ -250,20 +269,23 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		return "", usageAccum{}, false, fmt.Errorf("googleadkagents: agent: %w", err)
 	}
 
-	r, err := h.buildRunner(span.Context(), a, adkPlugin)
+	// Seed the session with config conversation + history turns. ComposePrompt
+	// builds them in order: config messages → history → userInput. We create
+	// the session ourselves, append each prior turn as an event, then run with
+	// only the final user message. This keeps the ADK model seeing the full
+	// conversation, not a flattened string.
+	userMsg, seedContents := splitSeedAndUser(p.Turns)
+	sessService := session.InMemoryService()
+	sessionID, err := seedSession(span.Context(), sessService, seedContents)
+	if err != nil {
+		span.Fail(err)
+		return "", usageAccum{}, false, fmt.Errorf("googleadkagents: session seed: %w", err)
+	}
+
+	r, err := h.buildRunner(span.Context(), a, adkPlugin, sessService)
 	if err != nil {
 		span.Fail(err)
 		return "", usageAccum{}, false, err
-	}
-
-	// Seed the session with config conversation + history turns before the
-	// user message. The ADK runner creates the session automatically; we
-	// prepend history by creating it ourselves and appending events, then
-	// running against that session. For the common AutoCreateSession path,
-	// we pre-seed by passing history contents as the user message preamble.
-	userMsg := &genai.Content{
-		Role:  genai.RoleUser,
-		Parts: []*genai.Part{{Text: req.UserInput}},
 	}
 
 	var streamingMode agent.StreamingMode
@@ -276,19 +298,30 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	var hadPartials bool
 
 	var turnHadPartials bool
-	for ev, runErr := range r.Run(span.Context(), "user", "", userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
+	for ev, runErr := range r.Run(span.Context(), "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
 			span.Fail(runErr)
-			// Keep tokens already accumulated from earlier events.
 			return "", usage, false, runErr
 		}
 		if ev == nil {
 			continue
 		}
 
+		// ErrorCode events are failures, not empty successes.
+		if ev.LLMResponse.ErrorCode != "" {
+			runErr = fmt.Errorf("googleadkagents: model error: %s: %s", ev.LLMResponse.ErrorCode, ev.LLMResponse.ErrorMessage)
+			span.Fail(runErr)
+			return "", usage, false, runErr
+		}
+
 		text := eventText(ev)
-		um := eventUsage(ev)
-		usage.add(um)
+
+		// Only accumulate usage from non-partial events; partials carry
+		// incomplete counts that the final event supersedes.
+		if !ev.LLMResponse.Partial {
+			um := eventUsage(ev)
+			usage.add(um)
+		}
 
 		if ev.LLMResponse.Partial {
 			if text != "" && onText != nil {
@@ -413,7 +446,9 @@ func buildTools(cfg aiserver.AiConfig, handlers map[string]aiserver.ToolHandler)
 		if bt != nil {
 			tools = append(tools, bt)
 		} else {
-			log.Printf("googleadkagents: NativeTool %q (key %q) not found as an ADK built-in; skipping", nt.ToolName, key)
+			warnNativeOnce.Do(func() {
+				log.Printf("googleadkagents: NativeTool %q (key %q) not found as an ADK built-in; skipping (further warnings suppressed)", nt.ToolName, key)
+			})
 			_ = spec
 		}
 	}
@@ -486,6 +521,8 @@ func builtinTool(name string) tool.Tool {
 
 // buildGenerateContentConfig maps allowlisted config.model.parameters onto
 // an ADK GenerateContentConfig. Returns nil when no parameters apply.
+// Key priority for max tokens: max_output_tokens > max_completion_tokens >
+// max_tokens (Gemini-native first, then OpenAI-compat aliases).
 func buildGenerateContentConfig(params map[string]any) *genai.GenerateContentConfig {
 	if len(params) == 0 {
 		return nil
@@ -507,8 +544,22 @@ func buildGenerateContentConfig(params map[string]any) *genai.GenerateContentCon
 		gcc.TopK = &f
 		set = true
 	}
-	if v, ok := intParam(params, "max_output_tokens", "max_tokens", "maxOutputTokens", "max_completion_tokens", "maxCompletionTokens"); ok {
+	if v, ok := intParam(params, "max_output_tokens", "maxOutputTokens", "max_completion_tokens", "maxCompletionTokens", "max_tokens", "maxTokens"); ok {
 		gcc.MaxOutputTokens = int32(v)
+		set = true
+	}
+	if v, ok := floatParam(params, "presence_penalty", "presencePenalty"); ok {
+		f := float32(v)
+		gcc.PresencePenalty = &f
+		set = true
+	}
+	if v, ok := floatParam(params, "frequency_penalty", "frequencyPenalty"); ok {
+		f := float32(v)
+		gcc.FrequencyPenalty = &f
+		set = true
+	}
+	if v, ok := intParam(params, "seed"); ok {
+		gcc.Seed = int32Ptr(int32(v))
 		set = true
 	}
 	if v, ok := stringSliceParam(params, "stop_sequences", "stop", "stopSequences"); ok {
@@ -520,6 +571,8 @@ func buildGenerateContentConfig(params map[string]any) *genai.GenerateContentCon
 	}
 	return gcc
 }
+
+func int32Ptr(v int32) *int32 { return &v }
 
 func floatParam(params map[string]any, keys ...string) (float64, bool) {
 	for _, k := range keys {
@@ -569,6 +622,59 @@ func stringSliceParam(params map[string]any, keys ...string) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+// --- Session seeding ---
+
+// splitSeedAndUser separates the composed prompt turns into seed content
+// (config messages + history, to prepend on the session) and the final user
+// message. When there is only one user turn and no preceding turns, seed is
+// empty.
+func splitSeedAndUser(turns []aiserver.Message) (*genai.Content, []*genai.Content) {
+	if len(turns) == 0 {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: ""}}}, nil
+	}
+	if len(turns) == 1 {
+		return turnToContent(turns[0]), nil
+	}
+	var seed []*genai.Content
+	for _, t := range turns[:len(turns)-1] {
+		seed = append(seed, turnToContent(t))
+	}
+	return turnToContent(turns[len(turns)-1]), seed
+}
+
+// turnToContent converts an aiserver.Message to a genai.Content. The Gemini
+// API recognises "user" and "model" roles.
+func turnToContent(m aiserver.Message) *genai.Content {
+	role := genai.RoleUser
+	if m.Role == "assistant" || m.Role == "model" {
+		role = "model"
+	}
+	text := handlerkit.ContentText(m)
+	return &genai.Content{Role: role, Parts: []*genai.Part{{Text: text}}}
+}
+
+// seedSession creates a session and appends seed events so the ADK runner
+// sees the prior conversation. Returns the session ID to pass to Run.
+func seedSession(ctx context.Context, svc session.Service, seed []*genai.Content) (string, error) {
+	resp, err := svc.Create(ctx, &session.CreateRequest{
+		AppName:   appName,
+		UserID:    "user",
+		SessionID: "s",
+	})
+	if err != nil {
+		return "", err
+	}
+	sess := resp.Session
+	for _, c := range seed {
+		ev := &session.Event{}
+		ev.LLMResponse.Content = c
+		if err := svc.AppendEvent(ctx, sess, ev); err != nil {
+			return "", err
+		}
+	}
+	return sess.ID(), nil
 }
 
 // --- Helpers ---

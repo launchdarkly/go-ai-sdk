@@ -1,7 +1,6 @@
 package googleadkagents
 
 import (
-	"strconv"
 	"strings"
 	"sync"
 
@@ -25,11 +24,9 @@ type telemetryPlugin struct {
 	handlers    map[string]aiserver.ToolHandler
 	instruction string
 
-	mu       sync.Mutex
-	chat     trace.Span
-	tools    map[string][]trace.Span // tool name → open spans (FIFO for parallel same-name calls)
-	toolArgs map[string][]map[string]any
-	toolSeq  int
+	mu    sync.Mutex
+	chat  trace.Span
+	tools map[string]trace.Span // FunctionCallID → open span
 }
 
 func newTelemetryPlugin(cfg aiserver.AiConfig, span kitbase.Run, handlers map[string]aiserver.ToolHandler) *telemetryPlugin {
@@ -37,8 +34,7 @@ func newTelemetryPlugin(cfg aiserver.AiConfig, span kitbase.Run, handlers map[st
 		cfg:      cfg,
 		span:     span,
 		handlers: handlers,
-		tools:    map[string][]trace.Span{},
-		toolArgs: map[string][]map[string]any{},
+		tools:    map[string]trace.Span{},
 	}
 }
 
@@ -95,7 +91,20 @@ func (tp *telemetryPlugin) onModelError(_ agent.Context, _ *model.LLMRequest, er
 	return nil, err
 }
 
-func (tp *telemetryPlugin) beforeTool(_ agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
+// functionCallID extracts the unique call ID from the agent context. The ADK
+// sets it on each function call event. We use it to key tool spans so
+// afterTool/onToolError close the correct span, even when the same tool is
+// called concurrently.
+func functionCallID(actx agent.Context, t tool.Tool) string {
+	if actx != nil {
+		if fc := actx.FunctionCallID(); fc != "" {
+			return fc
+		}
+	}
+	return t.Name()
+}
+
+func (tp *telemetryPlugin) beforeTool(actx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
 	name := t.Name()
 	for key, fn := range tp.handlers {
 		if nt, ok := fn.(*aiserver.NativeTool); ok {
@@ -110,35 +119,30 @@ func (tp *telemetryPlugin) beforeTool(_ agent.Context, t tool.Tool, args map[str
 	}
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
-	tp.toolSeq++
-	id := name + "#" + strconv.Itoa(tp.toolSeq)
-	s := tp.span.StartTool(name, id)
-	tp.tools[name] = append(tp.tools[name], s)
-	tp.toolArgs[name] = append(tp.toolArgs[name], args)
+	callID := functionCallID(actx, t)
+	s := tp.span.StartTool(name, callID)
+	tp.tools[callID] = s
 	tp.span.ToolArguments(s, args)
 	return nil, nil
 }
 
-func (tp *telemetryPlugin) takeToolSpan(name string) trace.Span {
-	queue := tp.tools[name]
-	if len(queue) == 0 {
+func (tp *telemetryPlugin) takeToolSpan(actx agent.Context, t tool.Tool) trace.Span {
+	callID := functionCallID(actx, t)
+	s, ok := tp.tools[callID]
+	if !ok {
 		return nil
 	}
-	s := queue[0]
-	tp.tools[name] = queue[1:]
-	if args := tp.toolArgs[name]; len(args) > 0 {
-		tp.toolArgs[name] = args[1:]
-	}
+	delete(tp.tools, callID)
 	return s
 }
 
-func (tp *telemetryPlugin) afterTool(_ agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
+func (tp *telemetryPlugin) afterTool(actx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
 	if tp.span == nil {
 		return result, nil
 	}
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
-	s := tp.takeToolSpan(t.Name())
+	s := tp.takeToolSpan(actx, t)
 	if s == nil {
 		return result, nil
 	}
@@ -149,13 +153,13 @@ func (tp *telemetryPlugin) afterTool(_ agent.Context, t tool.Tool, args, result 
 	return result, nil
 }
 
-func (tp *telemetryPlugin) onToolError(_ agent.Context, t tool.Tool, args map[string]any, err error) (map[string]any, error) {
+func (tp *telemetryPlugin) onToolError(actx agent.Context, t tool.Tool, args map[string]any, err error) (map[string]any, error) {
 	if tp.span == nil {
 		return nil, err
 	}
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
-	s := tp.takeToolSpan(t.Name())
+	s := tp.takeToolSpan(actx, t)
 	if s != nil {
 		tp.span.EndTool(s, err)
 	}
