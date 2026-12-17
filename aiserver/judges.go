@@ -293,9 +293,10 @@ func RunJudge(ctx context.Context, task JudgeTask, handlers []*ProviderHandler) 
 		return nil, nil
 	}
 	cfg := withoutOutputFormat(task.JudgeConfig) // a task from an older SDK may still carry it
-	// A messages judge on an agent handler gets its messages collapsed, also
-	// when the task was built with no handler to decide that.
-	if task.CollapseMessages || (task.JudgeMode == ModeMessages && handlerMode(h) == ModeAgent) {
+	// A messages judge on an agent handler gets its messages collapsed. The
+	// handler picked here decides, not task.CollapseMessages: the task may
+	// have been built with other handlers, or none.
+	if task.JudgeMode == ModeMessages && handlerMode(h) == ModeAgent {
 		cfg = collapseMessages(cfg)
 	}
 	vars := map[string]any{}

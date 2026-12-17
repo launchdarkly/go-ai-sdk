@@ -265,3 +265,78 @@ func TestResolvedPromptJudgesWithoutHandlersWarnOnce(t *testing.T) {
 		t.Errorf("%d scores, want none", n)
 	}
 }
+
+// A variation with empty instructions and one system message whose text is
+// empty defines a prompt, the empty one: the instruction string is "" and
+// the message list is that one empty system message, both from the served
+// variation. Only absent instructions and no messages keep the code's.
+func TestResolvePromptEmptySystemMessageIsAnEmptyPrompt(t *testing.T) {
+	v := otherVariation(map[string]any{
+		"instructions": "",
+		"messages":     []any{map[string]any{"role": "system", "content": ""}},
+	})
+	withResolveFake(t, map[string]any{"cfg": v})
+	rp, _ := ResolvePrompt(bg, codeArgs())
+	if rp.Source != ResolvedSourceVariation || rp.Prompt.isMessages() || rp.Prompt.Text != "" {
+		t.Errorf("instruction string: source %s prompt %+v, want variation with empty text", rp.Source, rp.Prompt)
+	}
+	args := codeArgs()
+	args.Prompt = Prompt{Messages: []Message{{Role: "system", Text: "code system"}}}
+	rp, _ = ResolvePrompt(bg, args)
+	want := []Message{{Role: "system", Text: ""}}
+	if rp.Source != ResolvedSourceVariation || len(rp.Prompt.Messages) != 1 ||
+		rp.Prompt.Messages[0].Role != want[0].Role || rp.Prompt.Messages[0].Text != "" {
+		t.Errorf("message list: source %s prompt %+v, want variation with %+v", rp.Source, rp.Prompt, want)
+	}
+}
+
+// Shutdown called from inside a background judge's handler, with or
+// without the handler's ctx, cancels that judge but does not wait for it.
+func TestShutdownFromInsideABackgroundJudgeDoesNotWaitForItself(t *testing.T) {
+	for name, withCtx := range map[string]bool{"handler ctx": true, "background ctx": false} {
+		t.Run(name, func(t *testing.T) {
+			withResolveFake(t, judgedVariations())
+			took := make(chan time.Duration, 1)
+			judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+				sctx := context.Background()
+				if withCtx {
+					sctx = ctx
+				}
+				start := time.Now()
+				_ = Shutdown(sctx)
+				took <- time.Since(start)
+				return HandlerResult{Output: `{"score":0.8}`}, nil
+			}, nil, CaptureDefault)
+			args := codeArgs()
+			args.Handlers = []*ProviderHandler{judge}
+			rp, _ := ResolvePrompt(bg, args)
+			_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+			backgroundRunning.Wait()
+			if d := <-took; d > time.Second {
+				t.Errorf("Shutdown inside the judge took %v", d)
+			}
+		})
+	}
+}
+
+// RunJudge decides from the handler it picks whether to collapse a messages
+// judge, not from the task: a task built for an agent handler keeps its
+// messages on a messages handler.
+func TestRunJudgeCollapsesForThePickedHandlerOnly(t *testing.T) {
+	withResolveFake(t, judgedVariations())
+	task := JudgeTask{
+		ConfigKey: judgeKey, JudgeProvider: "Judge", JudgeMode: ModeMessages, CollapseMessages: true,
+		JudgeConfig: AiConfig{Messages: []Message{{Role: "system", Text: "Score it."}}}, UserContext: userCtx,
+	}
+	var got HandlerRequest
+	messages := createHandler(ProvidesFor{"Judge", ModeMessages}, func(_ context.Context, req HandlerRequest) (HandlerResult, error) {
+		got = req
+		return HandlerResult{Output: `{"score":0.5}`}, nil
+	}, nil, CaptureDefault)
+	if _, err := RunJudge(bg, task, []*ProviderHandler{messages}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Config.Messages) != 1 || got.Config.Instructions != "" {
+		t.Errorf("a messages handler got messages %+v, instructions %q; want the messages kept", got.Config.Messages, got.Config.Instructions)
+	}
+}

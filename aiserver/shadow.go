@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -216,8 +217,22 @@ var (
 	// run's judges), so tests can wait for it.
 	backgroundRunning sync.WaitGroup
 	backgroundMu      sync.Mutex
-	backgroundCancels = map[*context.CancelFunc]struct{}{}
+	// backgroundWork is the background work still running.
+	backgroundWork = map[*bgWork]struct{}{}
+	// backgroundGoroutines maps the goroutines running background work (its
+	// own goroutine, and a shadow handler's) to that work, so Shutdown
+	// called from inside it does not wait for itself.
+	backgroundGoroutines = map[uint64]*bgWork{}
 )
+
+// bgWork is one piece of background work: a shadow, or a code-defined run's
+// judges and shadows.
+type bgWork struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type bgWorkKey struct{}
 
 func init() {
 	bridge.WaitShadows = backgroundRunning.Wait
@@ -232,33 +247,87 @@ const backgroundShutdownWait = 5 * time.Second
 // stopBackground cancels all running background work and waits for it to
 // finish, up to ctx's deadline or backgroundShutdownWait, so each piece
 // records its cancelled failure and spent tokens while the client is still
-// set. Shutdown runs it before it clears and flushes the client.
+// set. Work started while it waits is cancelled and waited for too. Called
+// from inside background work (a judge's or shadow's handler, on its
+// goroutine or with its ctx), it cancels that work but does not wait for
+// it, since that work cannot finish until Shutdown returns. Shutdown runs it
+// before it clears and flushes the client.
 func stopBackground(ctx context.Context) {
-	cancelBackground(ctx)
-	done := make(chan struct{})
-	go func() {
-		backgroundRunning.Wait()
-		close(done)
-	}()
+	self := callingWork(ctx)
 	limit := time.NewTimer(backgroundShutdownWait)
 	defer limit.Stop()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		sdkLogger().Warn("Shutdown stopped waiting for background AI work: its context ended", "error", ctx.Err())
-	case <-limit.C:
-		sdkLogger().Warn("Shutdown stopped waiting for background AI work: it did not stop in time", "wait", backgroundShutdownWait)
+	for {
+		var pending []*bgWork
+		backgroundMu.Lock()
+		for w := range backgroundWork {
+			w.cancel()
+			if w != self {
+				pending = append(pending, w)
+			}
+		}
+		backgroundMu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for _, w := range pending {
+			select {
+			case <-w.done:
+			case <-ctx.Done():
+				sdkLogger().Warn("Shutdown stopped waiting for background AI work: its context ended", "error", ctx.Err())
+				return
+			case <-limit.C:
+				sdkLogger().Warn("Shutdown stopped waiting for background AI work: it did not stop in time", "wait", backgroundShutdownWait)
+				return
+			}
+		}
 	}
+}
+
+// callingWork is the background work the caller is part of, by ctx or by
+// goroutine, or nil.
+func callingWork(ctx context.Context) *bgWork {
+	if w, ok := ctx.Value(bgWorkKey{}).(*bgWork); ok {
+		return w
+	}
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	return backgroundGoroutines[goroutineID()]
 }
 
 // cancelBackground cancels all running background work.
 func cancelBackground(context.Context) {
 	backgroundMu.Lock()
 	defer backgroundMu.Unlock()
-	for cancel := range backgroundCancels {
-		(*cancel)()
+	for w := range backgroundWork {
+		w.cancel()
 	}
-	clear(backgroundCancels)
+}
+
+// onBackgroundGoroutine records the calling goroutine as running w, until
+// the returned func is called.
+func onBackgroundGoroutine(w *bgWork) func() {
+	id := goroutineID()
+	backgroundMu.Lock()
+	backgroundGoroutines[id] = w
+	backgroundMu.Unlock()
+	return func() {
+		backgroundMu.Lock()
+		delete(backgroundGoroutines, id)
+		backgroundMu.Unlock()
+	}
+}
+
+// goroutineID is the calling goroutine's id, read from its stack header
+// ("goroutine 18 [running]:"); 0 if it cannot be read. Only Shutdown's
+// self-wait check uses it.
+func goroutineID() uint64 {
+	var buf [64]byte
+	b := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		id, _ := strconv.ParseUint(string(b[:i]), 10, 64)
+		return id
+	}
+	return 0
 }
 
 // startShadow runs one shadow in the background.
@@ -271,18 +340,23 @@ func startShadow(ctx context.Context, task ShadowTask, handlers []*ProviderHandl
 // Shutdown cancels it. A panic in fn is recovered and logged.
 func goBackground(ctx context.Context, fn func(context.Context)) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	w := &bgWork{cancel: cancel, done: make(chan struct{})}
+	ctx = context.WithValue(ctx, bgWorkKey{}, w)
 	backgroundMu.Lock()
-	backgroundCancels[&cancel] = struct{}{}
+	backgroundWork[w] = struct{}{}
 	backgroundMu.Unlock()
 	backgroundRunning.Go(func() {
+		leave := onBackgroundGoroutine(w)
 		defer func() {
 			if r := recover(); r != nil {
 				sdkLogger().Error("background AI work panicked", "panic", r)
 			}
+			leave()
 			backgroundMu.Lock()
-			delete(backgroundCancels, &cancel)
+			delete(backgroundWork, w)
 			backgroundMu.Unlock()
 			cancel()
+			close(w.done)
 		}()
 		fn(ctx)
 	})
@@ -525,6 +599,9 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 		}
 		done := make(chan outcome, 1)
 		go func() {
+			if w, ok := ctx.Value(bgWorkKey{}).(*bgWork); ok {
+				defer onBackgroundGoroutine(w)() // the handler is part of that work
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					done <- outcome{err: fmt.Errorf("handler panicked: %v", r)}
