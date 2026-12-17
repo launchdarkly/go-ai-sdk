@@ -1323,6 +1323,82 @@ func TestResolvedPromptLinkedRunTracksTheCodesModel(t *testing.T) {
 	}
 }
 
+// A run's events and root span name the model that ran, and keep the
+// variation's model config key and version only when that model is the
+// variation's: a linked run whose code runs another model drops them, a
+// linked run on the same model and a served variation that is not the
+// linked one keep them.
+func TestResolvedPromptReportsTheModelThatRan(t *testing.T) {
+	stamped := func(v map[string]any) map[string]any {
+		v["model"] = map[string]any{"name": "gpt-4o"}
+		v["provider"] = map[string]any{"name": "OpenAI"}
+		meta := v["_ldMeta"].(map[string]any)
+		meta["modelKey"], meta["modelVersion"] = "gpt-4o-key", 2
+		return v
+	}
+	chatResponse := map[string]any{"choices": []any{map[string]any{
+		"message": map[string]any{"role": "assistant", "content": "hi"}, "finish_reason": "stop"}},
+		"usage": map[string]any{"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}
+	for _, tc := range []struct {
+		name       string
+		variation  map[string]any
+		codeModel  string
+		source     ResolvedSource
+		wantModel  string
+		wantStamps bool
+	}{
+		{"linked, the code runs another model", stamped(linkedVariation(nil)), "gpt-4o-mini", ResolvedSourceLinked, "gpt-4o-mini", false},
+		{"linked, the code runs the variation's model", stamped(linkedVariation(nil)), "gpt-4o", ResolvedSourceLinked, "gpt-4o", true},
+		{"another variation served", stamped(otherVariation(nil)), "gpt-4o-mini", ResolvedSourceVariation, "gpt-4o", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := withResolveFake(t, map[string]any{"cfg": tc.variation})
+			exp := withStampedSpans(t)
+			args := codeArgs()
+			args.Model, args.Provider = tc.codeModel, "OpenAI"
+			rp, _ := ResolvePrompt(bg, args)
+			if rp.Source != tc.source {
+				t.Fatalf("source %s, want %s", rp.Source, tc.source)
+			}
+			if _, err := rp.Track(bg, "hi", okCall(chatResponse)); err != nil {
+				t.Fatal(err)
+			}
+			events := aiEvents(d.fakeLD)
+			if len(events) == 0 {
+				t.Fatal("no events")
+			}
+			for _, e := range events {
+				if e.Data["modelName"] != tc.wantModel {
+					t.Errorf("%s model %v, want %s", e.Event, e.Data["modelName"], tc.wantModel)
+				}
+				key, hasKey := e.Data["modelKey"]
+				version, hasVersion := e.Data["modelVersion"]
+				if tc.wantStamps && (key != "gpt-4o-key" || version != 2.0) {
+					t.Errorf("%s modelKey %v modelVersion %v, want the variation's gpt-4o-key and 2", e.Event, key, version)
+				}
+				if !tc.wantStamps && (hasKey || hasVersion) {
+					t.Errorf("%s carries the variation's modelKey %v and modelVersion %v for a model that did not run", e.Event, key, version)
+				}
+			}
+			roots := 0
+			for _, s := range exp.GetSpans() {
+				if s.Name != "invoke_agent" {
+					continue
+				}
+				roots++
+				for _, attr := range []string{"gen_ai.request.model", "gen_ai.response.model"} {
+					if got := spanAttr(s, attr); got != tc.wantModel {
+						t.Errorf("root %s %q, want %s", attr, got, tc.wantModel)
+					}
+				}
+			}
+			if roots != 1 {
+				t.Errorf("%d invoke_agent spans, want 1", roots)
+			}
+		})
+	}
+}
+
 // Track records the whole run before it starts the run's judges: a judge
 // handler always finds its run's generation, duration and token events
 // already tracked.
