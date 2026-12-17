@@ -100,6 +100,10 @@ type execArgs struct {
 	// stream whose consumer stops reading is tracked as a failure. Judges
 	// leave it false and keep their own rules.
 	failureRules bool
+	// epoch is the client epoch the run belongs to, or 0 to take the current
+	// one. A shadow's inline judge passes the shadow's own, so the judge's
+	// events are dropped too when a newer client replaced the shadow's.
+	epoch uint64
 }
 
 // execResult is one tracked invocation's outcome.
@@ -141,7 +145,9 @@ func (a execArgs) prepare() (TrackData, HandlerRequest, *trajectory.Recorder) {
 	}
 	if len(a.run.TrackData) > 0 || a.run.ShadowEvents {
 		td.extra = &extraTrackData{fields: maps.Clone(a.run.TrackData), shadow: a.run.ShadowEvents}
-		_, td.extra.epoch = clientAndEpoch()
+		if td.extra.epoch = a.epoch; td.extra.epoch == 0 {
+			_, td.extra.epoch = clientAndEpoch()
+		}
 	}
 	rec := trajectory.NewRecorder()
 	exposed := make(map[string]bool, len(a.config.Tools))
