@@ -126,6 +126,10 @@ var familyCreators = []struct {
 
 var nonAlphanumeric = regexp.MustCompile(`[^a-z0-9]`)
 
+// bedrockVersionSuffix is Bedrock's trailing model version, such as "-v1:0".
+// No Gateway catalog id has one.
+var bedrockVersionSuffix = regexp.MustCompile(`-v\d+:\d+$`)
+
 // key lowercases s and drops every character that is not a letter or digit,
 // so "AI21 Labs" and "ai21-labs" both become "ai21labs".
 func key(s string) string {
@@ -133,13 +137,14 @@ func key(s string) string {
 }
 
 // ID returns the AI Gateway model id for cfg: an explicit "creator/model" name
-// unchanged, otherwise the creator read from the model name, then from the
-// provider. It returns an error when no single creator can be determined.
+// unchanged, otherwise the model with any Bedrock version suffix removed and
+// the creator read from the model name, then from the provider. It returns an error when no single creator can be determined.
 func ID(cfg aiserver.AiConfig) (string, error) {
 	model, provider := cfg.Model.Name, cfg.Provider.Name
 	if strings.Contains(model, "/") {
 		return model, nil
 	}
+	model = bedrockVersionSuffix.ReplaceAllString(model, "")
 	if creator, rest, ok := creatorFromModel(model); ok {
 		return creator + "/" + rest, nil
 	}

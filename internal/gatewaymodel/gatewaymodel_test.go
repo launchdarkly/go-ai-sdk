@@ -222,3 +222,20 @@ func wantError(t *testing.T, cfg aiserver.AiConfig, sentinel error, names string
 		t.Fatalf("ID(%q, %q) returned id %q with its error", cfg.Provider.Name, cfg.Model.Name, got)
 	}
 }
+
+func TestStripsTheBedrockVersionSuffix(t *testing.T) {
+	cases := []struct{ provider, model, want string }{
+		{"Bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic/claude-sonnet-4-5-20250929"},
+		{"Bedrock", "meta.llama3-70b-instruct-v1:0", "meta/llama3-70b-instruct"},
+		{"Bedrock", "amazon.nova-pro-v1:0", "amazon/nova-pro"},
+		{"Anthropic", "claude-3-haiku-v2:10", "anthropic/claude-3-haiku"},
+		// Only a trailing suffix goes, and an explicit gateway id is left alone.
+		{"Bedrock", "anthropic.claude-v2:1-extra", "anthropic/claude-v2:1-extra"},
+		{"Bedrock", "anthropic/claude-sonnet-4-v1:0", "anthropic/claude-sonnet-4-v1:0"},
+	}
+	for _, c := range cases {
+		t.Run(c.model, func(t *testing.T) {
+			wantID(t, config(c.provider, c.model), c.want)
+		})
+	}
+}
