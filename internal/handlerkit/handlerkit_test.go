@@ -15,6 +15,7 @@ func TestEveryKitFunctionIsRegistered(t *testing.T) {
 		"TrackGraphEvent": TrackGraphEvent, "SelectHandler": SelectHandler, "ImageURL": ImageURL,
 		"ContentText": ContentText, "NodeTrackData": NodeTrackData, "GraphTrackData": GraphTrackData,
 		"GraphUserContext": GraphUserContext, "TrackNativeTool": TrackNativeTool,
+		"MergeSkillTools":         MergeSkillTools,
 		"RegisterErrorClassifier": RegisterErrorClassifier, "WithCallScope": WithCallScope,
 		"TrackTokens": TrackTokens, "FailureAttributes": FailureAttributes,
 	} {

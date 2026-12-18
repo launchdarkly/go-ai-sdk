@@ -75,7 +75,7 @@ func (g *NativeGraph) buildAgents(ctx context.Context, variables map[string]any)
 	var order []*aiserver.GraphNode
 	if _, err := g.def.Traverse(ctx, func(_ context.Context, n *aiserver.GraphNode, _ map[string]any) (any, error) {
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: variables}, aiserver.ModeAgent).System
-		a := newAgent(sanitizeName(n.Key), system, n.Config, g.opts.ToolHandlers)
+		a := newAgent(sanitizeName(n.Key), system, handlerkit.MergeSkillTools(n.Key, n.Config), g.opts.ToolHandlers)
 		a.key = n.Key
 		agents[n.Key] = a
 		order = append(order, n)

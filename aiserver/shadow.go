@@ -577,6 +577,10 @@ func runShadow(ctx context.Context, task ShadowTask, handlers []*ProviderHandler
 		ExistingClient: true,
 		NoUsage:        true,
 		NoFlagEvent:    true,
+		// A shadow gets no tools, including the tools of its skills: it is
+		// not a caller's run, and reading its skills would log conflicts
+		// that no one can act on.
+		NoSkillTools: true,
 		WrapHandler: func(h *ProviderHandler) *ProviderHandler {
 			return withDeadline(h, timeout)
 		},
