@@ -239,3 +239,32 @@ func TestStripsTheBedrockVersionSuffix(t *testing.T) {
 		})
 	}
 }
+
+// Every creator spelling, so deleting or renaming a table entry fails a row.
+func TestGatewayCreatorsPinned(t *testing.T) {
+	want := map[string]string{
+		"alibaba": "alibaba", "amazon": "amazon", "anthropic": "anthropic", "arceeai": "arcee-ai",
+		"bfl": "bfl", "bytedance": "bytedance", "cohere": "cohere", "deepseek": "deepseek",
+		"fishaudio": "fish-audio", "gemini": "google", "google": "google", "googleai": "google",
+		"inception": "inception", "inclusionai": "inclusionai", "inferencenet": "inference-net",
+		"interfaze": "interfaze", "klingai": "klingai", "meta": "meta", "minimax": "minimax",
+		"mistral": "mistral", "mistralai": "mistral", "mixedbread": "mixedbread",
+		"moonshotai": "moonshotai", "morph": "morph", "nvidia": "nvidia", "openai": "openai",
+		"perplexity": "perplexity", "poolside": "poolside", "prodia": "prodia", "quiverai": "quiverai",
+		"recraft": "recraft", "sakana": "sakana", "spacexai": "spacexai", "stepfun": "stepfun",
+		"tencent": "tencent", "thinkingmachines": "thinkingmachines", "typesafe": "typesafe-ai",
+		"typesafeai": "typesafe-ai", "voyage": "voyage", "xiaomi": "xiaomi", "xai": "spacexai", "zai": "zai",
+	}
+	if len(gatewayCreators) != len(want) {
+		t.Errorf("gatewayCreators has %d entries; want %d", len(gatewayCreators), len(want))
+	}
+	for name, creator := range want {
+		t.Run(name, func(t *testing.T) {
+			if got := gatewayCreators[name]; got != creator {
+				t.Errorf("gatewayCreators[%q] = %q; want %q", name, got, creator)
+			}
+			// Through ID, on a host that hosts every creator.
+			wantID(t, config("Bedrock", name+".some-model"), creator+"/some-model")
+		})
+	}
+}
