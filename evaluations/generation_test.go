@@ -356,7 +356,7 @@ func TestTrajectoryPerRow(t *testing.T) {
 	}
 	r.client = e.ld
 	r.rows = []row{renderRow(0, "q0", nil, nil, nil), renderRow(1, "q1", nil, nil, nil)}
-	gens, err := r.generate(context.Background())
+	gens, err := r.generate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

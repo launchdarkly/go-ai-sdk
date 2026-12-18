@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -545,5 +546,38 @@ func TestNoGoroutineLeak(t *testing.T) {
 			t.Fatalf("goroutines: %d before, %d after", before, runtime.NumGoroutine())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRowIsJudgedAndEmittedWhileALaterRowGenerates(t *testing.T) {
+	e := newEnv(t, 2)
+	firstCriterion := make(chan struct{})
+	var once sync.Once
+	e.ld.trackErr = func(event string, d map[string]any) error {
+		if event == criterionEventName {
+			once.Do(func() { close(firstCriterion) })
+		}
+		return nil
+	}
+	h := handler("OpenAI", aiserver.ModeMessages, func(_ context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+		if req.UserInput == "q1" {
+			select {
+			case <-firstCriterion:
+			case <-time.After(5 * time.Second):
+				return aiserver.HandlerResult{}, errors.New("the first row was not judged while this row generated")
+			}
+		}
+		return aiserver.HandlerResult{Output: "out:" + req.UserInput}, nil
+	})
+	args := baseArgs(h)
+	args.Criteria = []Criterion{mustScorer(t, "s", constScorer(1), nil)}
+	mustRun(t, e.module(), args)
+	for _, ev := range e.ld.events(generationEventName) {
+		if ev.Data["status"] != "COMPLETE" {
+			t.Fatalf("generation event %v", ev.Data)
+		}
+	}
+	if len(e.ld.events(criterionEventName)) != 2 || e.ld.flushes != 1 {
+		t.Fatalf("%d criterion events, %d flushes", len(e.ld.events(criterionEventName)), e.ld.flushes)
 	}
 }
