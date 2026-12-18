@@ -22,6 +22,9 @@ const (
 	systemOnePath  = "/v1/systemone"
 	clientTimeout  = 10 * time.Second
 	maxRetries     = 2
+	// maxRetryDelay caps a server-requested Retry-After, like the skills
+	// store's default MaxBackoff.
+	maxRetryDelay = 30 * time.Second
 )
 
 // systemOneRequest is the POST /v1/systemone body.
@@ -110,16 +113,16 @@ func retryable(status int) bool {
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }
 
-// retryDelay is Retry-After (seconds or an HTTP date) when present, else the
+// retryDelay is Retry-After (seconds or an HTTP date, capped at maxRetryDelay) when present, else the
 // official SDKs' backoff: 0.5 s doubling to 5 s, with 25 % jitter.
 func retryDelay(attempt int, retryAfter string) time.Duration {
 	retryAfter = strings.TrimSpace(retryAfter)
 	// The upper bound rejects +Inf and values that overflow a time.Duration; NaN fails both checks.
 	if s, err := strconv.ParseFloat(retryAfter, 64); err == nil && s >= 0 && s < float64(math.MaxInt64/int64(time.Second)) {
-		return time.Duration(s * float64(time.Second))
+		return min(time.Duration(s*float64(time.Second)), maxRetryDelay)
 	}
 	if at, err := http.ParseTime(retryAfter); err == nil {
-		return max(time.Until(at), 0)
+		return min(max(time.Until(at), 0), maxRetryDelay)
 	}
 	d := min(500*time.Millisecond<<attempt, 5*time.Second)
 	return time.Duration(float64(d) * (1 + 0.25*(2*rand.Float64()-1)))

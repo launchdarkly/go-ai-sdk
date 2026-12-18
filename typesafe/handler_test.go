@@ -465,3 +465,17 @@ func TestRetryDelayBounds(t *testing.T) {
 		t.Errorf("retryDelay(0, %q) = %v, want 2s", " 2 ", d)
 	}
 }
+
+// A server-requested Retry-After is capped, so a hostile or broken response
+// cannot park the caller for hours or years. A small value passes through.
+func TestRetryDelayCap(t *testing.T) {
+	far := time.Now().Add(3 * 365 * 24 * time.Hour).UTC().Format(http.TimeFormat)
+	for _, h := range []string{"99999999", "3600", far} {
+		if d := retryDelay(0, h); d != maxRetryDelay {
+			t.Errorf("retryDelay(0, %q) = %v, want the %v cap", h, d, maxRetryDelay)
+		}
+	}
+	if d := retryDelay(0, "2"); d != 2*time.Second {
+		t.Errorf("retryDelay(0, %q) = %v, want 2s", "2", d)
+	}
+}
