@@ -42,6 +42,9 @@ on every other span: `CaptureContent: aiserver.CaptureOff` on the handler, or
 handler call. Model, provider, usage, status, tool names and scores are written either way. The
 `$ld:ai:offline-evals:*` result events never carry any of this content.
 
+On the generation event, `usage` carries `inputTokens` (cache-inclusive), `outputTokens` and, when
+the handler reports cache tokens, `cacheReadInputTokens` and `cacheCreationInputTokens`.
+
 ## Example
 
 ```go
@@ -72,7 +75,7 @@ if !res.Passed { os.Exit(1) }
 
 | Argument | Meaning |
 | --- | --- |
-| `Key` | Stable offline-evaluation key: `^[a-z0-9][a-z0-9._-]*$`, at most 128 characters, checked before any network I/O. `Run` GETs `…/offline-evaluations/{key}`, POSTs (`key` and `name`) when the evaluation is missing, or PATCHes a full config snapshot when it exists, then creates a new run. PATCH omits `name`. The result `URL` stays the run link. Requires the offline-evaluations API. |
+| `Key` | Stable offline-evaluation key: `^[a-z0-9][a-z0-9._-]*$`, at most 128 characters, checked before any network I/O. `Run` GETs `…/offline-evaluations/{key}`, POSTs (`key` and `name`) when the evaluation is missing, or PATCHes a full config snapshot when it exists, then creates a new run. PATCH omits `name`. The PATCH, like the row-upload and cancel POSTs, is retried on 429, 5xx and transport failures, up to `MaxAttempts` attempts; the create POST is retried on 429 only. The result `URL` stays the run link. Requires the offline-evaluations API and go-ai-sdk 1.1.0 or later. |
 | `Dataset` | `DatasetKey("...")` for a hosted dataset, or `InlineRows{...}` (`map[string]any` values with `input`, `expectedOutput`, `variables`, `metadata`, optional `rowIdx`; a `DatasetRow` is rejected). |
 | `Handler` / `Handlers` | Exactly one. Each config (generation and every judge) picks its handler by provider and mode; an exact provider beats `*`; there is no mode fallback. |
 | `Generation` / `AIConfig` | Exactly one. `AIConfig: &AIConfigRef{Key, Variation}` reads the latest variation version; `Overrides` replace single fields. |
@@ -81,6 +84,7 @@ if !res.Passed { os.Exit(1) }
 | `Concurrency` | In-flight handler, judge and scorer calls (default 10). |
 | `PollInterval` / `PollTimeout` | Summary polling (default 2s / 3m; 0 means the default). Large datasets need a longer timeout. |
 | `PollIntervalExact` / `PollTimeoutExact` | Optional `*time.Duration` overrides used as given, so `new(time.Duration(0))` is a real zero (no wait between polls; one poll before the deadline). When set, they replace `PollInterval` / `PollTimeout`. A negative value in any of the four fields is rejected, even when the other field of the pair is set. |
+| `GitHub` | Optional `*GitHubOptions{Repository, CommitSHA, PullRequestNumber, Disable}` linking the run to the GitHub repository, commit and pull request it came from. In GitHub Actions these are detected from `GITHUB_REPOSITORY`, `GITHUB_SHA`, and `GITHUB_REF` (`refs/pull/<n>/merge`) or `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`; a field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. A run with any of them is recorded with source `github`. `Disable: true` turns detection off and records an ordinary API run. `Repository` is `owner/name` (at most 200 characters), `CommitSHA` a lowercase hex SHA of 7 to 64 characters, and `PullRequestNumber` from 1 to 2147483647, checked before any network I/O; a detected value outside those rules is dropped, so detection never fails a run. |
 
 A TypeSafe judge (a config with `classifiers`) returns several labels from one call; its criterion
 event is one score, the first label's, with that label's key as the reason. A malformed TypeSafe

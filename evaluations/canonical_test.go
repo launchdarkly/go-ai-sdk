@@ -174,6 +174,8 @@ func TestContentHash(t *testing.T) {
 		{"numbers", gen(statusComplete, map[string]any{"score": 1.0, "p": 0.1, "tiny": 1e-5, "big": 1e16,
 			"list": []any{3, math.Copysign(0, -1), 2.5e-7}, "neg": -2}, map[string]any{"input_tokens": 7, "output_tokens": 9}, ""),
 			"ae920410735c7fe62767503ea2121965d264b0d26abe396736d03be6aac77ae7"},
+		{"cache tokens", gen(statusComplete, "cached", map[string]any{"input_tokens": 12, "output_tokens": 4, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 88}, ""),
+			"e341992f08b78f23befd3df6345384f5df7e91cb81052b63d5aa9feec16c25bf"},
 		{"UTF-16 key order", gen(statusComplete, map[string]any{"z": 1, "\uff61": 2, "\U0001F600": 3}, nil, ""),
 			sha256Hex("{\"error\":null,\"output\":{\"z\":1,\"\U0001F600\":3,\"\uff61\":2},\"status\":\"COMPLETE\"}")},
 	} {
