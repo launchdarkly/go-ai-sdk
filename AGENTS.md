@@ -14,10 +14,16 @@ Tier 0  aiserver                 core: no provider SDK imports
         internal/kitbase     type-free handler-kit helpers (SpanUsage, HandlerSpanOptions, Run, ...); imports nothing from aiserver
         internal/handlerkit  typed access to the handler kit that stays unexported in aiserver; imports aiserver, never imported by it
         internal/conndiag    test-only: on a failed test, logs who closed each client connection (imported by _test.go files only)
+        internal/telemetry   span-content gate and span helpers shared by aiserver, the handler packages and the experimental runners; imports no module package
+        internal/neverforward  test-only: the model.parameters keys no handler may forward, each value carrying a marker for handler tests
+        internal/layout      test-only: module-wide tests of the package layout
 Tier 1  claudemessages openaimessages bedrockmessages langchainmessages
         claudeagents   openaiagents   bedrockagents
         internal/{anthropicwire,openaiwire,bedrockwire}  provider wire helpers for each provider's messages/agents pair; bedrockwire is also used by llms and langchainwire
+        internal/chatwire  OpenAI-compatible Chat Completions wire helper for handlers that call a Chat Completions proxy or gateway (imports openai-go)
         internal/procgroup  runs a child in its own process group, killed as a group on cancel (Unix; no-op elsewhere)
+        internal/sdkapi  handler-package entry to aiserver (Config, Graph, CreateHandler); does not report $ld:ai:sdk:usage (imports aiserver, internal/bridge, internal/telemetry)
+        internal/stategraph  small state-graph runner behind langchainagents: named nodes, one static or conditional edge per node, an entry point, a state schema
         internal/langchainwire  LangChain wire helper for langchainmessages/langchainagents; builds the built-in llms models (imports llms and internal/bedrockwire, plus the anthropic/openai option packages, bedrockruntime and genai for retries)
         skills         Agent Skills (core; imports aiserver and golang.org/x/sys, no provider SDK)
         evaluations    Evaluations from Code (core; imports aiserver and golang.org/x/text, no provider SDK)
@@ -128,7 +134,7 @@ One module (`go.mod`); each package imports only what it needs.
 | `go.opentelemetry.io/otel` (+ `sdk`, `trace`, `otlptracehttp`) | `aiserver`, handlers | Tracer provider, spans, OTLP export |
 | `github.com/google/uuid` | `aiserver` | Run ids |
 | `github.com/anthropics/anthropic-sdk-go` | `claudemessages`, `claudeagents`, `llms`, `internal/langchainwire` (`option` only) | Anthropic Messages API; `internal/langchainwire` sets `option.WithMaxRetries` on the built-in Anthropic model |
-| `github.com/openai/openai-go/v3` | `openaimessages`, `openaiagents`, `llms`, `internal/langchainwire` (`option` only) | OpenAI Responses API; Chat Completions in `llms`; `internal/langchainwire` sets `option.WithMaxRetries` on the built-in OpenAI model |
+| `github.com/openai/openai-go/v3` | `openaimessages`, `openaiagents`, `llms`, `internal/chatwire`, `internal/langchainwire` (`option` only) | OpenAI Responses API; Chat Completions in `llms` and `internal/chatwire`; `internal/langchainwire` sets `option.WithMaxRetries` on the built-in OpenAI model |
 | `github.com/aws/aws-sdk-go-v2` (+ `config`, `credentials`, `service/bedrockruntime`, `eventstream`), `github.com/aws/smithy-go` | `bedrockmessages`, `bedrockagents`, `llms`, `internal/langchainwire` (`service/bedrockruntime` only) | Bedrock Converse / ConverseStream; `internal/langchainwire` sets `RetryMaxAttempts` on the AWS client for the built-in Bedrock model |
 | `google.golang.org/genai` | `llms`, `internal/langchainwire` (`HTTPRetryOptions` only) | Gemini API (`generateContent` / `streamGenerateContent`) for the built-in Gemini model; `internal/langchainwire` sets retry attempts on it |
 | `golang.org/x/sys` | `skills` | `*at()` filesystem calls for skill materialization |
