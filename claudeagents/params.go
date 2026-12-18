@@ -14,7 +14,7 @@ import (
 // maxTurns is read by maxStepsFor; maxBudgetUsd has no Messages API field and
 // needs per-model pricing, so it is left out.
 type queryOptions struct {
-	body          map[string]any         // thinking, output_config.effort / .format
+	body          map[string]any         // thinking, output_config.effort
 	reqOpts       []option.RequestOption // betas → anthropic-beta
 	fallbackModel string
 }
@@ -42,15 +42,8 @@ func buildQueryOptions(params map[string]any) queryOptions {
 	if t := thinkingParam(params); t != nil {
 		q.body["thinking"] = t
 	}
-	oc := map[string]any{}
 	if e, ok := param(params, "effort"); ok {
-		oc["effort"] = e
-	}
-	if f := outputFormatParam(params); f != nil {
-		oc["format"] = f
-	}
-	if len(oc) > 0 {
-		q.body["output_config"] = oc
+		q.body["output_config"] = map[string]any{"effort": e}
 	}
 	if b, ok := param(params, "betas"); ok {
 		if list, ok := b.([]any); ok {
@@ -105,20 +98,6 @@ func thinkingParam(params map[string]any) map[string]any {
 		}
 	}
 	return nil
-}
-
-// outputFormatParam maps the Agent SDK's outputFormat ({type: "json_schema",
-// schema}) onto Messages API structured outputs, which take the same shape.
-// Like toOutputFormatOption in JavaScript, anything else is dropped and the
-// schema is passed through as written.
-func outputFormatParam(params map[string]any) map[string]any {
-	v, _ := param(params, "outputFormat")
-	src, _ := v.(map[string]any)
-	schema, ok := src["schema"].(map[string]any)
-	if !ok || src["type"] != "json_schema" {
-		return nil
-	}
-	return map[string]any{"type": "json_schema", "schema": schema}
 }
 
 // shouldFallBack reports a failure the Agent SDK's fallbackModel covers: the
