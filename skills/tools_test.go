@@ -281,6 +281,53 @@ func TestUninitializedStoreIsNeverFinalEvenWhenReadable(t *testing.T) {
 	}
 }
 
+// A slice's pointer names only its first element: two views of one array —
+// fields[:1] and fields — are different values, so the clone keeps each at
+// its own length instead of reusing the first copy for both.
+func TestCloneKeepsSameStartSlicesAtTheirOwnLengths(t *testing.T) {
+	_, _ = setup(t)
+	fields := []string{"city", "country"}
+	params := map[string]any{"type": "object", "oneOf": []any{
+		map[string]any{"required": fields[:1]},
+		map[string]any{"required": fields},
+	}}
+	s := NewSkill(SkillFields{Key: "pdf", Version: 1, Content: []byte("x"), ContentHash: sha("x"),
+		Tools: []aiserver.Tool{{Name: "a", Type: "function", Parameters: params}}})
+	got := s.Tools()[0].Parameters
+	oneOf := got["oneOf"].([]any)
+	first := oneOf[0].(map[string]any)["required"].([]string)
+	second := oneOf[1].(map[string]any)["required"].([]string)
+	if len(first) != 1 || first[0] != "city" {
+		t.Fatalf("first branch required = %v, want [city]", first)
+	}
+	if len(second) != 2 || second[1] != "country" {
+		t.Fatalf("second branch required = %v, want both fields", second)
+	}
+}
+
+// A named slice type and its underlying type share storage without copying;
+// the clone must key on the type too, or it hands one type's copy to a slot
+// expecting the other (a reflective Set panic) or the wrong schema outright.
+func TestCloneOfSameStorageDifferentSliceTypes(t *testing.T) {
+	_, _ = setup(t)
+	type required []string
+	fields := []string{"city", "country"}
+	params := map[string]any{"type": "object",
+		"required": required(fields), // named type, same backing array
+		"oneOf":    []any{map[string]any{"required": fields}},
+	}
+	s := NewSkill(SkillFields{Key: "pdf", Version: 1, Content: []byte("x"), ContentHash: sha("x"),
+		Tools: []aiserver.Tool{{Name: "a", Type: "function", Parameters: params}}})
+	got := s.Tools()[0].Parameters
+	if r, ok := got["required"].(required); !ok || len(r) != 2 {
+		t.Fatalf("named-typed required = %T %v, want the named type with both fields", got["required"], got["required"])
+	}
+	inner := got["oneOf"].([]any)[0].(map[string]any)["required"].([]string)
+	if len(inner) != 2 || inner[1] != "country" {
+		t.Fatalf("underlying-typed required = %v, want both fields", inner)
+	}
+}
+
 // "Bad tool data drops only that tool"
 
 func TestToolsNotAnArrayDropsEveryTool(t *testing.T) {

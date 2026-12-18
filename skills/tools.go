@@ -176,31 +176,50 @@ func deepCloneMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
-	c := &deepCloner{copies: map[uintptr]any{}}
+	c := &deepCloner{copies: map[cloneKey]any{}}
 	return c.mapAny(m)
 }
 
 // deepCloner deep-copies one schema value. copies remembers every map and
-// slice it has already copied, keyed by the address of the original's
-// storage: a value reachable twice is copied once and shared inside the
-// copy, and a cycle is copied as a cycle instead of recursing until the
-// stack overflows. A hand-built schema from NewSkill or a custom SkillStore
-// can hold one; decoded envelopes cannot.
+// slice it has already copied: a value reachable twice is copied once and
+// shared inside the copy, and a cycle is copied as a cycle instead of
+// recursing until the stack overflows. A hand-built schema from NewSkill or
+// a custom SkillStore can hold one; decoded envelopes cannot.
 type deepCloner struct {
-	copies map[uintptr]any
+	copies map[cloneKey]any
 }
 
-// remember records copy as the copy of v's storage, so a later revisit of
-// that storage inside the same clone returns it.
-func (c *deepCloner) remember(v reflect.Value, copy any) {
-	if p := v.Pointer(); p != 0 {
-		c.copies[p] = copy
+// cloneKey identifies one collection being copied. A slice's pointer names
+// only its first element, and a map's only its header, so the key carries
+// the collection's type as well: two views of one array — fields[:1] and
+// fields, or a named slice type and its underlying type — are different
+// values and must be copied each at its own type and length.
+type cloneKey struct {
+	typ reflect.Type
+	ptr uintptr
+	len int // slices only; a map's header is already unique
+}
+
+func mapKey(v reflect.Value) cloneKey {
+	return cloneKey{typ: v.Type(), ptr: v.Pointer()}
+}
+
+func sliceKey(v reflect.Value) cloneKey {
+	return cloneKey{typ: v.Type(), ptr: v.Pointer(), len: v.Len()}
+}
+
+// remember records cloned as the copy of key's collection, so a later
+// revisit of that collection inside the same clone returns it. A nil
+// backing array (an empty slice) has no address to key on and is skipped.
+func (c *deepCloner) remember(key cloneKey, cloned any) {
+	if key.ptr != 0 {
+		c.copies[key] = cloned
 	}
 }
 
 func (c *deepCloner) mapAny(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
-	c.remember(reflect.ValueOf(m), out)
+	c.remember(mapKey(reflect.ValueOf(m)), out)
 	for k, v := range m {
 		out[k] = c.value(v)
 	}
@@ -209,7 +228,7 @@ func (c *deepCloner) mapAny(m map[string]any) map[string]any {
 
 func (c *deepCloner) sliceAny(s []any) []any {
 	out := make([]any, len(s))
-	c.remember(reflect.ValueOf(s), out)
+	c.remember(sliceKey(reflect.ValueOf(s)), out)
 	for i, e := range s {
 		out[i] = c.value(e)
 	}
@@ -224,7 +243,7 @@ func (c *deepCloner) value(v any) any {
 		if x == nil {
 			return nil
 		}
-		if cloned, ok := c.copies[reflect.ValueOf(x).Pointer()]; ok {
+		if cloned, ok := c.copies[mapKey(reflect.ValueOf(x))]; ok {
 			return cloned
 		}
 		return c.mapAny(x)
@@ -232,7 +251,7 @@ func (c *deepCloner) value(v any) any {
 		if x == nil {
 			return nil
 		}
-		if cloned, ok := c.copies[reflect.ValueOf(x).Pointer()]; ok {
+		if cloned, ok := c.copies[sliceKey(reflect.ValueOf(x))]; ok {
 			return cloned
 		}
 		return c.sliceAny(x)
@@ -255,11 +274,11 @@ func (c *deepCloner) reflect(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return v
 		}
-		if cloned, ok := c.copies[v.Pointer()]; ok {
+		if cloned, ok := c.copies[mapKey(v)]; ok {
 			return reflect.ValueOf(cloned)
 		}
 		out := reflect.MakeMapWithSize(v.Type(), v.Len())
-		c.remember(v, out.Interface())
+		c.remember(mapKey(v), out.Interface())
 		for it := v.MapRange(); it.Next(); {
 			out.SetMapIndex(it.Key(), c.reflect(it.Value()))
 		}
@@ -268,11 +287,11 @@ func (c *deepCloner) reflect(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return v
 		}
-		if cloned, ok := c.copies[v.Pointer()]; ok {
+		if cloned, ok := c.copies[sliceKey(v)]; ok {
 			return reflect.ValueOf(cloned)
 		}
 		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		c.remember(v, out.Interface())
+		c.remember(sliceKey(v), out.Interface())
 		for i := range v.Len() {
 			out.Index(i).Set(c.reflect(v.Index(i)))
 		}
