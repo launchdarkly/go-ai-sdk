@@ -252,7 +252,13 @@ Text the markers do not reach drifts, so check it by hand. The release PR does
 not merge until the root `README.md`, every package `README.md`, `AGENTS.md`
 and `agents.md`, the examples, the `go get` lines and any maturity banner
 (early-development or experimental notes) match the version being released.
-Paste the grep that shows it in the release PR, for example
-`grep -rnE '0\.[0-9]+\.[0-9]+|0\.x|early development|experimental' --include='*.md' . | grep -v CHANGELOG`,
-and explain each remaining hit (shadow requests is the one experimental
-package).
+Paste the output of both greps in the release PR. The first lists every
+`PackageVersion` snippet that is not the released version (it must print
+nothing); the second lists maturity banners and version mentions to explain,
+one by one (shadow requests is the one experimental package):
+
+```sh
+V=$(jq -r '."."' .release-please-manifest.json)
+grep -rnE 'PackageVersion *= *"[0-9]+\.[0-9]+\.[0-9]+"' --include='*.md' . | grep -vF "\"$V\""
+grep -rnE '[0-9]+\.[0-9]+\.[0-9]+|0\.x|early development|experimental' --include='*.md' . | grep -v CHANGELOG
+```
