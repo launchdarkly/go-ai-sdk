@@ -309,6 +309,25 @@ func TestToolConversion(t *testing.T) {
 }
 
 // tool loop and blocking-path telemetry.
+func TestReturnsCacheTokensBesideTheUncachedInput(t *testing.T) {
+	cached := scripted{resp: &llms.ContentResponse{Choices: []*llms.ContentChoice{{
+		Content: "done", StopReason: "end_turn",
+		GenerationInfo: map[string]any{"InputTokens": 12, "OutputTokens": 7, "CacheReadInputTokens": 900, "CacheCreationInputTokens": 88},
+	}}}}
+	h, _, _ := setup(t, cached)
+	res, err := h.Invoke(bg, aiserver.HandlerRequest{Config: instr("sys"), UserInput: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"input_tokens": 12.0, "output_tokens": 7.0, "cache_read_input_tokens": 900.0, "cache_creation_input_tokens": 88.0}
+	if !reflect.DeepEqual(res.Usage, want) {
+		t.Errorf("usage = %v", res.Usage)
+	}
+	if u := handlerkit.ParseUsage(res.Usage); u.Input != 1000 {
+		t.Errorf("parsed input = %v", u.Input)
+	}
+}
+
 func TestToolLoopAndTelemetry(t *testing.T) {
 	h, f, exp := setup(t, toolTurn("a", map[string]any{"city": "Paris"}), toolTurn("b", map[string]any{}), textTurn("final", 2, 3))
 	var calls []string
@@ -544,7 +563,8 @@ func TestStreamErrorAndAbandon(t *testing.T) {
 		t.Fatalf("abandoned spans = %d", len(snaps))
 	}
 	for _, s := range snaps {
-		if spanAttrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+		if a := spanAttrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+			a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 			t.Errorf("%s: attrs=%v status=%v", s.Name(), spanAttrs(s), s.Status().Code)
 		}
 	}
@@ -725,12 +745,64 @@ func TestDefaultModelRouting(t *testing.T) {
 		!reflect.DeepEqual(sent.ResponseFormat.JSONSchema.Schema, c.OutputFormat) { // the schema is sent verbatim
 		t.Errorf("openai request body = %s (err %v)", body, err)
 	}
-	if !reflect.DeepEqual(res.Output, map[string]any{"name": "Al"}) || res.Usage["input_tokens"] != float64(7) || res.Usage["output_tokens"] != float64(3) {
+	if !reflect.DeepEqual(res.Output, map[string]any{"name": "Al"}) || res.Usage["input_tokens"] != float64(5) || res.Usage["cache_read_input_tokens"] != float64(2) || res.Usage["output_tokens"] != float64(3) {
 		t.Errorf("openai result = %#v usage %v", res.Output, res.Usage)
 	}
 	chat := spansByName(exp)["chat gpt-4o"][0]
 	if a := spanAttrs(chat); a["gen_ai.usage.cache_read.input_tokens"] != "2" || a["gen_ai.response.finish_reasons"] != `["stop"]` {
 		t.Errorf("openai chat span = %v", a)
+	}
+}
+
+// Gemini route: the built-in model runs the tool loop on the Gemini API and
+// sends the thought signature back with the function call on the next turn.
+func TestDefaultModelGeminiRoute(t *testing.T) {
+	var bodies []map[string]any
+	replies := []string{
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}},"thoughtSignature":"c2lnLTE="}]},"finishReason":"STOP"}],
+"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"found it"}]},"finishReason":"STOP"}],
+"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3,"cachedContentTokenCount":4}}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		bodies = append(bodies, m)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, replies[min(len(bodies)-1, len(replies)-1)])
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+	t.Setenv("GOOGLE_API_KEY", "test")
+	exp := withTracer(t)
+	c := instr("base")
+	c.Provider.Name = "Gemini"
+	c.Model.Name = "gemini-3.1-pro-preview"
+	c.Tools = map[string]aiserver.Tool{"lookup": {Name: "lookup", Type: "function", Parameters: map[string]any{"type": "object"}}}
+	tools := map[string]aiserver.ToolHandler{"lookup": aiserver.ToolFunc(func(context.Context, map[string]any) (any, error) { return "result", nil })}
+	res, err := must(newHandler(Options{})).Invoke(bg, aiserver.HandlerRequest{Config: c, UserInput: "q", ToolHandlers: tools})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("requests = %d, want 2", len(bodies))
+	}
+	contents := bodies[1]["contents"].([]any)
+	call := contents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)
+	resp := contents[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)
+	if call["thoughtSignature"] != "c2lnLTE=" || resp["name"] != "lookup" || !reflect.DeepEqual(resp["response"], map[string]any{"output": "result"}) {
+		t.Errorf("second request contents = %v", contents)
+	}
+	if res.Output != "found it" {
+		t.Errorf("output = %#v", res.Output)
+	}
+	chat := spansByName(exp)["chat gemini-3.1-pro-preview"]
+	if len(chat) != 2 {
+		t.Fatalf("chat spans = %d, want 2", len(chat))
+	}
+	if a := spanAttrs(chat[1]); a["gen_ai.provider.name"] != "gcp.gemini" || a["gen_ai.usage.cache_read.input_tokens"] != "4" {
+		t.Errorf("gemini chat span = %v", a)
 	}
 }
 
