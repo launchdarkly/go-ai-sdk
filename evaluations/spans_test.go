@@ -306,6 +306,11 @@ func TestEvaluationSpansForPlainFunctions(t *testing.T) {
 			m["gen_ai.evaluation.explanation"].AsString() != "correct" {
 			t.Errorf("result %v", m)
 		}
+		// Every criterion scores from 0 to 1; the range lets a viewer show "1 / 1".
+		if mn, mx := m["launchdarkly.evaluation.score.min"], m["launchdarkly.evaluation.score.max"]; mn.Type() != attribute.FLOAT64 || mn.AsFloat64() != 0 ||
+			mx.Type() != attribute.FLOAT64 || mx.AsFloat64() != 1 {
+			t.Errorf("score range min=%v max=%v", mn.Emit(), mx.Emit())
+		}
 		for _, k := range []string{"gen_ai.evaluation.score.label", "verdict", "passed", "successDirection"} {
 			if _, has := m[k]; has {
 				t.Errorf("result carries %s", k)
@@ -611,10 +616,12 @@ func TestNoUserTurnWithoutRowInput(t *testing.T) {
 	}
 }
 
-// A Bedrock config's spans name the provider aws.bedrock, as the Bedrock and
-// LangChain handlers write it; other providers are lowercased as configured.
+// A Bedrock config's spans name the provider aws.bedrock and a Gemini config's
+// gcp.gemini, as the handlers write them; other providers, including other
+// Google spellings, are lowercased as configured.
 func TestModelIdentityBedrock(t *testing.T) {
-	for provider, want := range map[string]string{"Bedrock": "aws.bedrock", "bedrock": "aws.bedrock", "OpenAI": "openai", "": ""} {
+	for provider, want := range map[string]string{"Bedrock": "aws.bedrock", "bedrock": "aws.bedrock", "Gemini": "gcp.gemini", "gemini": "gcp.gemini",
+		"Google": "google", "Vertex": "vertex", "OpenAI": "openai", "": ""} {
 		got := map[string]string{}
 		var cfg aiserver.AiConfig
 		cfg.Provider.Name = provider

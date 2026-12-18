@@ -19,14 +19,15 @@ var rootSurface = []string{
 	"ErrConfigureLocked", "ErrGraphDisabled", "ErrInvalidProviders", "ErrNoHandler", "ErrNotInitialized", "EventChunk", "EventDone",
 	"EventHandoff", "EventNodeDone", "EventNodeStart", "EventType", "GetClient", "Graph", "GraphDefinition",
 	"GraphEdge", "GraphNode", "GraphOptions", "GraphResponse", "GraphStreamEvent", "HandlerRequest",
-	"HandlerResult", "HandlerStreamEvent", "ImageSource", "InitClient", "InitOptions", "InitWithClient",
+	"HandlerResult", "HandlerStreamEvent", "History", "ImageSource", "InitClient", "InitOptions", "InitWithClient",
 	"InputDetails", "InspectConfig", "InspectResult", "InvokeFunc", "JudgeConfiguration", "JudgeRef",
 	"JudgeResult", "JudgeRunResult", "JudgeTask", "LDClient", "Message", "Mode", "ModeAgent", "ModeMessages",
 	"Model", "NativeGraphRunner", "NativeTool", "NewCallOptions", "NewRegistry", "PackageName",
-	"PackageVersion", "ParseTemplate", "ProviderHandler", "ProviderResponse", "ProvidesFor", "Registry",
-	"RegistryEntries", "ResolveGraph", "RouteResult", "RunJudge", "RunNodeOptions", "SDKOptions", "SetLogger",
-	"Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
-	"ToolResultString", "Track", "TrackData", "TraverseVisitor", "VariationMeta", "WithConversationID",
+	"PackageVersion", "ParseTemplate", "Prompt", "ProviderHandler", "ProviderResponse", "ProvidesFor", "Registry",
+	"RegistryEntries", "ResolveGraph", "ResolvePrompt", "ResolvePromptArgs", "ResolvedPrompt", "ResolvedSource",
+	"ResolvedSourceFallback", "ResolvedSourceLinked", "ResolvedSourceVariation", "RouteResult", "RunJudge", "RunNodeOptions", "RunShadow", "SDKOptions", "SetLogger",
+	"ShadowResult", "ShadowTask", "ShadowVariables", "Shutdown", "StreamEvent", "StreamFunc", "TokenUsage", "Tool", "ToolFunc", "ToolHandler",
+	"ToolResultString", "Track", "TrackData", "TrackOption", "TraverseVisitor", "VariationMeta", "WithConversationID",
 	"WithHistory", "WithVariables",
 }
 
@@ -77,16 +78,24 @@ func TestRootSurfaceIsPinned(t *testing.T) {
 	}
 }
 
-// No experimental name (shadow requests) leaks onto the root.
+// promotedShadowNames are the shadow requests names now on the root. The
+// deprecated experimental/shadowrequests package keeps them as aliases.
+var promotedShadowNames = []string{"RunShadow", "ShadowResult", "ShadowTask", "ShadowVariables"}
+
+// No experimental-only name (the deprecated shadow requests wrappers) leaks
+// onto the root.
 func TestNoExperimentalNameOnRoot(t *testing.T) {
 	root := exportedNames(t, "*.go")
 	experimental := exportedNames(t, "../experimental/shadowrequests/*.go")
-	for _, must := range []string{"ShadowConfig", "RunShadow"} {
+	for _, must := range []string{"ShadowConfig", "ShadowAIConfig", "ShadowOptions"} {
 		if !slices.Contains(experimental, must) {
 			t.Fatalf("experimental surface lost %s; the leak check would be vacuous", must)
 		}
 	}
 	for _, n := range experimental {
+		if slices.Contains(promotedShadowNames, n) {
+			continue
+		}
 		if slices.Contains(root, n) {
 			t.Errorf("experimental name %s is on the aiserver root", n)
 		}
@@ -111,12 +120,14 @@ func TestNoSkillsNameOnRoot(t *testing.T) {
 
 // handlerKitNames are the handler-kit and drift names that are not public
 // API. Handler packages reach the kit through internal/handlerkit and
-// internal/kitbase; none of these may come back onto the root.
+// internal/kitbase; none of these may come back onto the root. Prompt is not
+// listed: the root's Prompt is the code-defined prompt ResolvePrompt takes,
+// not the kit's composed prompt (internal/handlerkit.Prompt).
 var handlerKitNames = []string{
 	"BuildJudgeTasks", "BuildJudgeTasksArgs", "CallableTools", "ComposePrompt", "ContentText",
 	"ContextIdentity", "ContextToMap", "DefaultOTLPEndpoint", "FormattingInstructions", "GraphSpanName",
 	"GraphTopology", "GraphTopologyEdge", "HandlerRun", "HandlerSpanOptions", "ImageURL", "NormalizeMode",
-	"OutputFormatInstruction", "ParseAiConfig", "ParseJSONWithPossibleFences", "ParseUsage", "Prompt",
+	"OutputFormatInstruction", "ParseAiConfig", "ParseJSONWithPossibleFences", "ParseUsage",
 	"RegisterAiSdkPackage", "ReportUsage", "SameHandlerIdentity", "SelectHandler", "SetLDSpanAttributes", "SetLDSpanAttributesFor",
 	"SetUsageSpanAttributes", "SpanUsage", "StartHandlerRun", "TracerPrefix", "TrackGraphEvent", "VarLD",
 	"VarLDContext", "WildcardProvider", "WithOutputFormat", "WrapToolHandlers",

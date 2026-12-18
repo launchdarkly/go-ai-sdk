@@ -1,8 +1,8 @@
 // Package langchainmessages is the LangChain messages handler for aiserver
 // (providesFor */messages), built on the SDK's llms package. One handler
 // serves any provider: the config's provider.name picks a built-in llms model
-// (Anthropic, Bedrock, or OpenAI Chat Completions for anything else), or the
-// caller injects one.
+// (Anthropic, Bedrock, Gemini, or OpenAI Chat Completions for anything else),
+// or the caller injects one.
 package langchainmessages
 
 import (
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 
@@ -27,7 +28,7 @@ const (
 	// $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/langchainmessages"
 	// PackageVersion is this package's release version.
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.2.0" // x-release-please-version
 	// SpanName is the root span name for both the blocking and streaming paths.
 	SpanName = "invoke_agent"
 	// maxSteps bounds the tool loop; 10 matches the JavaScript handler.
@@ -61,10 +62,10 @@ type Options struct {
 	Model llms.Model
 	// ModelFactory is called per request when Model is nil. When both are nil
 	// the handler builds a built-in llms model from config.provider.name:
-	// "anthropic", "bedrock", or OpenAI for anything else.
+	// "anthropic", "bedrock", "gemini", or OpenAI for anything else.
 	ModelFactory ModelFactory
 	// MaxRetries is the retry count on the built-in model the handler builds
-	// (OpenAI, Anthropic or Bedrock). nil keeps the provider SDK's default; 0
+	// (OpenAI, Anthropic, Bedrock, or Gemini). nil keeps the provider SDK's default; 0
 	// means a single attempt. A negative count, or MaxRetries together with
 	// Model or ModelFactory, is refused by NewHandler: set retries on that
 	// model instead.
@@ -117,6 +118,12 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to Config.
 	Variables map[string]any
 	// Handler configures the handler the wrapper builds.
@@ -125,6 +132,12 @@ type InvokeOptions struct {
 
 // LangChainMessages invokes configKey through a fresh LangChain messages
 // handler. opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, which serves every provider in messages mode, so a shadow
+// whose variation is in agent mode runs only if opts.Registry has a handler
+// for it, and is otherwise skipped with a debug log.
 func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("langchain-messages.langchainMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -137,6 +150,7 @@ func LangChainMessages(ctx context.Context, configKey, userInput string, userCtx
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
@@ -164,7 +178,7 @@ type runResult struct {
 }
 
 func (r runResult) rawUsage() map[string]any {
-	return map[string]any{"input_tokens": r.usage.Input, "output_tokens": r.usage.Output}
+	return kitbase.HandlerUsage(r.usage)
 }
 
 // run is the tool loop shared by both paths; onText is nil when blocking.
@@ -191,6 +205,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: langchainwire.GenAISystem, ProviderName: langchainwire.SpanProviderName(cfg), RequestModel: cfg.Model.Name,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	var res runResult
 	var bindSchema map[string]any
@@ -202,7 +217,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		r.Fail(err)
 		return res, err
 	}
-	opts := langchainwire.CallOptions(cfg.Model.Parameters)
+	opts := langchainwire.ModelCallOptions(cfg)
 	if len(tools) > 0 {
 		opts = append(opts, llms.WithTools(tools))
 	}

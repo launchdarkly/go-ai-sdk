@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -23,7 +24,7 @@ import (
 
 const (
 	PackageName    = "github.com/launchdarkly/go-ai-sdk/claudemessages"
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.2.0" // x-release-please-version
 	// SpanName is the root span name for both the blocking and streaming paths.
 	SpanName = "invoke_agent"
 	// maxSteps bounds the tool loop. 10 matches the
@@ -103,12 +104,24 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 
 // ClaudeMessages invokes configKey through a fresh Anthropic messages handler.
 // opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, so a shadow whose variation is an Anthropic messages config
+// runs; a shadow on any other provider or mode runs only if opts.Registry
+// has a handler for it, and is otherwise skipped with a debug log.
 func ClaudeMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("claude-messages.claudeMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -121,6 +134,7 @@ func ClaudeMessages(ctx context.Context, configKey, userInput string, userCtx ld
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
@@ -224,6 +238,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: "anthropic", RequestModel: model,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	params := anthropic.MessageNewParams{
 		Model: anthropic.Model(model), MaxTokens: anthropicwire.MaxTokens(req.Config),
@@ -241,8 +256,13 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	for step := range maxSteps + 1 {
 		chat := r.StartChat(model)
 		msg, stopped, terr := h.turn(r.Context(), params, onText)
-		if stopped {
+		if stopped || terr != nil {
+			// A stream reports input usage when it starts, so a turn that fails
+			// or is abandoned part way has already spent tokens.
 			usage.Add(msg.Usage)
+			r.AddUsage(kitbase.Partial(anthropicwire.SpanUsage(msg.Usage)))
+		}
+		if stopped {
 			r.Abandon()
 			return "", usage, true, nil
 		}

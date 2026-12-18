@@ -15,8 +15,8 @@ Requires Go 1.26.
 
 | Package | Tier | What it does |
 |---|---|---|
-| [`aiserver`](aiserver) | 0 | Core client: `Config`, `Graph`, `ResolveGraph`, `InspectConfig`, registry, lifecycle, judges, telemetry |
-| [`experimental/shadowrequests`](experimental/shadowrequests) | 0 | Experimental: shadow requests |
+| [`aiserver`](aiserver) | 0 | Core client: `Config`, `Graph`, `ResolveGraph`, `ResolvePrompt`, `InspectConfig`, registry, lifecycle, judges, shadow requests, telemetry |
+| [`experimental/shadowrequests`](experimental/shadowrequests) | 0 | Deprecated: wrappers over the core shadow requests in `aiserver` |
 | [`skills`](skills) | 1 | Agent Skills: skill references on AI Configs, verified content, materialization to disk, delivery store, watcher |
 | [`evaluations`](evaluations) | 1 | Evaluations from Code: run a dataset through a handler, score it with judges and scorers, gate CI on the verdict |
 | [`claudemessages`](claudemessages) | 1 | Anthropic Messages API handler — `{Anthropic, messages}` |
@@ -28,7 +28,7 @@ Requires Go 1.26.
 | [`openaiagents`](openaiagents) | 1 | OpenAI agent handler, `OpenAIGraph`, `ToOpenAIAgents` — `{OpenAI, agent}` |
 | [`bedrockagents`](bedrockagents) | 1 | Bedrock agent handler, `BedrockGraph` — `{Bedrock, agent}` |
 | [`langchainagents`](langchainagents) | 1 | LangChain-style agent handler, `LangChainGraph`, `ToLangGraph` — `{*, agent}` |
-| [`llms`](llms) | 1 | Chat-model interface and built-in OpenAI / Anthropic / Bedrock models for the LangChain handlers |
+| [`llms`](llms) | 1 | Chat-model interface and built-in OpenAI / Anthropic / Bedrock / Gemini models for the LangChain handlers |
 | [`examples`](examples) | — | Integration entry point |
 
 LangChain publishes no official Go SDK. `langchainmessages` and `langchainagents` keep the
@@ -36,6 +36,12 @@ LangChain handler contract (the `*` fallback for any provider) on the SDK's own 
 and state-graph runner, with no community port. `claudeagents` runs the
 Claude Code built-in tools on the host itself (see its README's security note). Each
 package README lists what its Go version does differently.
+
+<!-- experimental-features:start (generated; do not edit by hand) -->
+## Experimental features
+
+This SDK has no experimental features.
+<!-- experimental-features:end -->
 
 ## Quick start
 
@@ -97,6 +103,21 @@ resp, err = aiserver.Config(aiserver.ConfigArgs{Key: "summariser", Registry: reg
 out, err = aiserver.Graph("travel-agent-flow", aiserver.GraphOptions{Registry: registry}).Invoke(ctx, "Plan a week in Lisbon", user)
 ```
 
+A prompt you keep in code gets the same runtime control through
+`aiserver.ResolvePrompt`: the code's prompt is the default, LaunchDarkly
+decides per request, and you make the provider call yourself inside
+`Track` ([details](aiserver/README.md#code-defined-prompts)).
+
+```go
+rp, err := aiserver.ResolvePrompt(ctx, aiserver.ResolvePromptArgs{
+	Key: "summariser", Context: user, LinkedVariation: "code",
+	Prompt: aiserver.Prompt{Text: summariserPrompt}, Model: "gpt-4o", Provider: "OpenAI",
+})
+resp, err := rp.Track(ctx, question, func(ctx context.Context) (any, error) {
+	return callOpenAI(ctx, rp.Model, rp.Prompt.Text, rp.Parameters, question)
+})
+```
+
 `ResolveGraph` takes the same `GraphOptions.Registry`. Handlers and tools passed
 directly on a call take precedence over the registry's.
 
@@ -123,7 +144,7 @@ unset.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | OTLP/HTTP trace endpoint (`/v1/traces` is appended); default `https://otel.observability.app.launchdarkly.com` |
 | `LD_SERVICE_NAME` | no | `service.name` resource attribute; default `go-sdk` |
 | `LD_ENVIRONMENT` | no | `deployment.environment` resource attribute; omitted when unset |
-| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID for AI Config Monitoring trace correlation (`environmentId` / `feature_flag.set.id`); omitted when unset |
+| `LD_ENVIRONMENT_ID` | no | LaunchDarkly environment ID for AI Config Monitoring trace correlation (`environmentId`, `feature_flag.set.id` and `launchdarkly.environment.id`); omitted when unset |
 | `LD_PROJECT_KEY` | only for Evaluations from Code | LaunchDarkly project key ([evaluations](evaluations/README.md)) |
 | `LD_API_TOKEN` | only for Evaluations from Code | LaunchDarkly API access token ([evaluations](evaluations/README.md)) |
 | `LD_API_BASE_URI` | no | Evaluations management API host; default `https://app.launchdarkly.com`; never taken from `LD_BASE_URI` ([evaluations](evaluations/README.md)) |
