@@ -301,6 +301,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		Tracer: PackageName, Name: SpanName, System: system, RequestModel: model, ProviderName: providerName(req.Config),
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText)
 
 	client, err := h.clientFor(req.Config)
 	if err != nil {
