@@ -260,6 +260,10 @@ func (e *fakeEnv) moduleWith(opts InitEvaluationsOptions) *EvaluationsModule {
 		e.t.Fatalf("InitEvaluations: %v", err)
 	}
 	m.api.sleep = func(ctx context.Context, d time.Duration) error { return ctx.Err() }
+	// CI runs on GitHub Actions: hide the real job so exact run bodies stay
+	// "api". GitHub tests set these seams themselves.
+	m.getenv = func(string) string { return "" }
+	m.readFile = func(path string) ([]byte, error) { return nil, fmt.Errorf("read %s: no such file", path) }
 	return m
 }
 

@@ -17,8 +17,7 @@ built-in `NativeTool` sentinels.
 | `native.go` | `ToClaudeAgents`: sub-agent tools built in `ReverseTraverse`, graph span and graph events. |
 | `params.go` | `model.parameters` → Messages API (`thinking`, `output_config.effort` / `.format`, `anthropic-beta`, `fallbackModel`); the JS `FORWARDED_QUERY_OPTION_KEYS` allowlist. |
 | `builtins.go` | The ten Claude Code built-in `NativeTool` sentinels. |
-| `hosttools.go` | The eight host-executed built-ins: schemas, `workspace` (WorkDir confinement via `os.Root`, todo list), executors. |
-| `proc_unix.go`, `proc_other.go` | Bash process group (killed as a group on timeout) on Unix; no-op elsewhere. |
+| `hosttools.go` | The eight host-executed built-ins: schemas, `workspace` (WorkDir confinement via `os.Root`, todo list), executors. Bash runs in its own process group (`internal/procgroup`), killed as a group on timeout on Unix. |
 | `hosttools_test.go` | Per-tool tests, confinement abuse matrix, Bash timeout/cap, handler and `ToClaudeAgents` wiring. |
 | `fake_test.go` | `httptest` Anthropic server, fake LaunchDarkly client, span exporter setup. |
 | `handler_test.go` | Handler tests (prompt, tools, loop, telemetry, streaming, history). |
@@ -37,7 +36,7 @@ const PackageName, PackageVersion, SpanName, DefaultMaxSteps
 var ErrToolNotFound, ErrUnsupportedNativeTool, ErrMaxSteps error
 type Options struct{ Client *anthropic.Client; APIKey string; CaptureContent aiserver.ContentCapture; MaxSteps int; WorkDir string }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; ShadowTimeout; Variables; Handler Options }
 func ClaudeAgents(ctx, configKey, userInput string, userCtx ldcontext.Context, *InvokeOptions) (aiserver.ProviderResponse, error)
 type GraphOptions struct{ ToolHandlers; GraphJudge; Registry }
 func ClaudeGraph(key string, GraphOptions, Options) (*aiserver.AgentGraph, error)
@@ -78,7 +77,7 @@ run ends) only when one is enabled. `workspace.rel` rejects `..` components and 
 outside `WorkDir` (or its symlink-resolved form); all file I/O then goes through the `os.Root`,
 which refuses symlinks leaving it. Directory walks use `root.FS()` with `fs.WalkDir` (no
 symlinked-directory traversal). Executor errors become `is_error` tool results and mark the
-`execute_tool` span ERROR; they never fail the run (unlike `ToolFunc` errors), so the
+`execute_tool` span ERROR with `error.type` `tool_error` and no `gen_ai.tool.call.result`; they never fail the run (unlike `ToolFunc` errors), so the
 model can recover as it does in Claude Code. The tool span's message is a short status (e.g.
 `bash: exit code 3`), not the command output.
 
@@ -107,8 +106,8 @@ tool tracks `$ld:ai:graph:node` once per node with a 0-based `index`, runs the c
 own sub-agent tools, and then tracks `$ld:ai:graph:handoff_success` (`sourceKey`/`targetKey`), or
 `:handoff_failure` when the child failed. `$ld:ai:graph:*` events carry the graph's `TrackData`
 (as `aiserver.Graph`); a definition resolved without a context tracks nothing. Each Anthropic
-node tracks its own generation, duration and token events under a node `TrackData` that shares
-the graph's run id. A node opens no `invoke_agent` root: its `chat` / `execute_tool` spans nest
+node tracks its own generation, duration, token and tool-call events under a node `TrackData`
+with a fresh run id per entry: each node is its own model call and is counted as its own run. A node opens no `invoke_agent` root: its `chat` / `execute_tool` spans nest
 under the graph span (a sub-agent's under the calling tool span), and its `$ld:ai:graph:node`
 event identifies it. A non-Anthropic node runs through `GraphDefinition.RunNode` and gets no
 sub-agent tools. The `launchdarkly.graph` span carries `launchdarkly.graph.key`, `launchdarkly.graph.path` and
