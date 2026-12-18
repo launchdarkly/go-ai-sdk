@@ -33,7 +33,7 @@ const (
 	// PackageName is the Go import path, registered for `$ld:ai:sdk:info`.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/litellmmessages"
 	// PackageVersion is this package's release version.
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.2.0" // x-release-please-version
 	// SpanName is the root span name for both the blocking and streaming paths.
 	SpanName = "invoke_agent"
 	// maxSteps bounds the tool loop, matching the JavaScript handler.
