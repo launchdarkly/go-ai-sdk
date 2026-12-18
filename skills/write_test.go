@@ -489,7 +489,7 @@ func TestAtomicRenameFailure(t *testing.T) {
 				t.Fatal("target changed")
 			}
 		}
-		if !slices.Equal(listed, want) && (len(listed) != 0 || len(want) != 0) {
+		if !slices.Equal(listed, want) && !(len(listed) == 0 && len(want) == 0) {
 			t.Fatalf("leftovers %v", listed)
 		}
 		_ = readManifest(t, root) // still valid JSON after a per-skill error

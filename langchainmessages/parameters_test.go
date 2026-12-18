@@ -112,7 +112,7 @@ func TestNeverForwardedParameters(t *testing.T) {
 				}
 				temperature := body["temperature"]
 				if provider == "Gemini" {
-					temperature = body["generationConfig"].(map[string]any)["temperature"]
+					temperature, _ = body["generationConfig"].(map[string]any)["temperature"]
 				}
 				if temperature != 0.3 {
 					t.Errorf("%s: temperature = %v", p.name, temperature)

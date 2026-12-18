@@ -508,7 +508,7 @@ func (s *LaunchDarklySkillStore) run(ctx context.Context, done chan struct{}) {
 		}
 		s.reader.abandon()
 		answered := s.answered
-		if !re.recycled || !answered {
+		if !(re.recycled && answered) {
 			s.failures++
 			s.reader.diag.ConnectionFailures = s.failures
 			s.reader.diag.LastError = re.msg
