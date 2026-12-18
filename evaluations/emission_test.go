@@ -198,7 +198,7 @@ func TestFlushBound(t *testing.T) {
 	for _, s := range log {
 		switch {
 		case strings.HasPrefix(s, "track "):
-			if since++; since > 2+3 {
+			if since++; since > 2 {
 				t.Fatal("more than bound events between flushes")
 			}
 		case s == "flush":

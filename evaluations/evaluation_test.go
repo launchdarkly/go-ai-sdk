@@ -73,7 +73,7 @@ func TestJudgeResolution(t *testing.T) {
 		t.Fatalf("resolution context %v", c)
 	}
 	log := e.logSnapshot()
-	if i := slices.Index(log, "judge acc"); !(i == 0 && i < slices.Index(log, "GET projects/proj/datasets/ds")) {
+	if i := slices.Index(log, "judge acc"); i != 0 || i >= slices.Index(log, "GET projects/proj/datasets/ds") {
 		t.Fatalf("resolution must come first, before dataset resolution: %v", log)
 	}
 	ev := e.ld.events(criterionEventName)[0].Data
@@ -382,7 +382,7 @@ func TestMessageHistoryCarriesTheTrajectory(t *testing.T) {
 	mustRun(t, e.module(), args)
 	h := rec.all()[0].Variables["message_history"].(string)
 	iIn, iTool, iOut, iFmt := strings.Index(h, "q0"), strings.Index(h, "1. lookup"), strings.Index(h, "answer"), strings.Index(h, "Your response MUST")
-	if !(iIn >= 0 && iIn < iTool && iTool < iOut && iOut < iFmt) {
+	if iIn < 0 || iIn >= iTool || iTool >= iOut || iOut >= iFmt {
 		t.Fatalf("history order: %q", h)
 	}
 	if !strings.Contains(h, "{{expected_output}} café 東京") || strings.Contains(h, `\u`) {

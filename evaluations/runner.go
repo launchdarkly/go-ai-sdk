@@ -568,8 +568,8 @@ func (r *runState) resolveJudges(ctx context.Context) error {
 		}
 		rj.config = cfg
 		rj.handler = selectHandler(r.pool, cfg.Provider.Name, mode)
-		switch {
-		case rj.handler == nil:
+		switch rj.handler {
+		case nil:
 			problems = append(problems, fmt.Sprintf("judge %q (provider %q, %s mode) has no handler", j.key, cfg.Provider.Name, mode))
 		default:
 			if p := promptProblem(mode, cfg.Instructions, cfg.Messages); p != "" {

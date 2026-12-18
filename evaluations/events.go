@@ -340,12 +340,8 @@ func (e *emitter) track(name string, rowIndex int, build func() (map[string]any,
 		}
 	}()
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.pending++
-	due := e.pending >= e.bound
-	e.mu.Unlock()
-	if due {
-		defer e.flush()
-	}
 	p, err := build()
 	if err == nil {
 		var b []byte
@@ -355,6 +351,9 @@ func (e *emitter) track(name string, rowIndex int, build func() (map[string]any,
 	}
 	if err != nil {
 		e.logger.Error("failed to emit evaluation event", "event", name, "rowIndex", rowIndex, "error", err)
+	}
+	if e.pending >= e.bound {
+		e.flushLocked()
 	}
 }
 
@@ -371,8 +370,12 @@ func isNil(v any) bool {
 
 func (e *emitter) flush() {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.flushLocked()
+}
+
+func (e *emitter) flushLocked() {
 	e.pending = 0
-	e.mu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
 			e.logger.Error("LaunchDarkly client flush failed", "panic", r)
