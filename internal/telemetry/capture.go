@@ -104,6 +104,17 @@ func BindCall(ctx context.Context, c uint8) context.Context {
 	return context.WithValue(ctx, captureKey{}, b)
 }
 
+// BindCallIfUnmarked is BindCall unless ctx already carries a pending core
+// binding, which it leaves alone. A WithProviders wrapper uses it so the
+// handler that was invoked or routed to keeps its own setting, not that of
+// an older copy the wrapper closes over.
+func BindCallIfUnmarked(ctx context.Context, c uint8) context.Context {
+	if b, _ := ctx.Value(captureKey{}).(*binding); b != nil && b.pending.Load() {
+		return ctx
+	}
+	return BindCall(ctx, c)
+}
+
 // Enter is the CreateHandler wrapper's binding: it consumes a pending core
 // binding on ctx, or else starts a new invocation with the handler's own c.
 // Either way, nested calls under the returned context bind afresh.

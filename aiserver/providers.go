@@ -26,15 +26,17 @@ func (h *ProviderHandler) WithProviders(providers ...string) (*ProviderHandler, 
 	c.Providers = list
 	// The copy's functions still close over h, so a direct call would read
 	// h.CaptureContent. Bind the copy's own setting first; the original
-	// wrapper keeps that binding, as it does on the core call path.
+	// wrapper keeps that binding, as it does on the core call path. A binding
+	// already pending (from the core, or an outer copy) is left alone, so the
+	// handler that was routed to or invoked keeps its own setting.
 	if invoke := h.Invoke; invoke != nil {
 		c.Invoke = func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
-			return invoke(bindCall(ctx, c.CaptureContent), req)
+			return invoke(bindCallIfUnmarked(ctx, c.CaptureContent), req)
 		}
 	}
 	if stream := h.Stream; stream != nil {
 		c.Stream = func(ctx context.Context, req HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
-			return stream(bindCall(ctx, c.CaptureContent), req)
+			return stream(bindCallIfUnmarked(ctx, c.CaptureContent), req)
 		}
 	}
 	return &c, nil

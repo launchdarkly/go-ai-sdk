@@ -239,8 +239,10 @@ written on spans only when capture is enabled for the call's `ctx`
   path (`executeAndTrack`, `executeAndStream`, evaluations) binds the value of
   the handler it routed to, marked pending; the `CreateHandler` wrapper
   consumes that mark and keeps the core's binding, so a copied handler with a
-  different `CaptureContent` is honoured. A direct `Invoke`/`Stream` call (no
-  mark) binds the handler's own setting. The `$ld:ai:tool_call` tool wrapper
+  different `CaptureContent` is honoured. A direct `Invoke`/`Stream` call
+  binds the handler's own setting; on a `WithProviders` copy the copy's
+  wrapper binds it (pending) unless a mark is already there, so the outermost
+  copy, or the handler the core routed to, wins. The `$ld:ai:tool_call` tool wrapper
   clears an unconsumed mark, so a handler called from a tool binds its own.
   A nested `CaptureDefault` handler follows the process default, not the
   enclosing handler's explicit value.
