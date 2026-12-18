@@ -16,7 +16,7 @@ var rootSurface = []string{
 	"AIConfig", "AgentGraph", "AiConfig", "CallOption", "CallOptions", "CaptureDefault", "CaptureOff",
 	"CaptureOn", "Compose", "Config", "ConfigArgs", "Configure", "ContentBlock", "ContentCapture",
 	"ConversationIDSpanProcessor", "CreateHandler", "ErrConfigDisabled", "ErrConfigNotFound",
-	"ErrConfigureLocked", "ErrGraphDisabled", "ErrNoHandler", "ErrNotInitialized", "EventChunk", "EventDone",
+	"ErrConfigureLocked", "ErrGraphDisabled", "ErrInvalidProviders", "ErrNoHandler", "ErrNotInitialized", "EventChunk", "EventDone",
 	"EventHandoff", "EventNodeDone", "EventNodeStart", "EventType", "GetClient", "Graph", "GraphDefinition",
 	"GraphEdge", "GraphNode", "GraphOptions", "GraphResponse", "GraphStreamEvent", "HandlerRequest",
 	"HandlerResult", "HandlerStreamEvent", "History", "ImageSource", "InitClient", "InitOptions", "InitWithClient",
@@ -128,7 +128,7 @@ var handlerKitNames = []string{
 	"ContextIdentity", "ContextToMap", "DefaultOTLPEndpoint", "FormattingInstructions", "GraphSpanName",
 	"GraphTopology", "GraphTopologyEdge", "HandlerRun", "HandlerSpanOptions", "ImageURL", "NormalizeMode",
 	"OutputFormatInstruction", "ParseAiConfig", "ParseJSONWithPossibleFences", "ParseUsage",
-	"RegisterAiSdkPackage", "ReportUsage", "SelectHandler", "SetLDSpanAttributes", "SetLDSpanAttributesFor",
+	"RegisterAiSdkPackage", "ReportUsage", "SameHandlerIdentity", "SelectHandler", "SetLDSpanAttributes", "SetLDSpanAttributesFor",
 	"SetUsageSpanAttributes", "SpanUsage", "StartHandlerRun", "TracerPrefix", "TrackGraphEvent", "VarLD",
 	"VarLDContext", "WildcardProvider", "WithOutputFormat", "WrapToolHandlers",
 }
