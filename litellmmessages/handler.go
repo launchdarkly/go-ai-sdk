@@ -232,15 +232,13 @@ func schema(outputFormat map[string]any) map[string]any {
 	return s
 }
 
-// runUsage is the handler-result usage summed over every turn. It omits cache
-// keys: prompt_tokens already includes them.
-type runUsage struct{ input, output float64 }
+// runUsage is the usage summed over every turn, cache buckets included.
+type runUsage struct{ kitbase.SpanUsage }
 
-func (u *runUsage) add(s kitbase.SpanUsage) { u.input += s.Input; u.output += s.Output }
+func (u *runUsage) add(s kitbase.SpanUsage) { u.Add(s) }
 
-func (u runUsage) raw() map[string]any {
-	return map[string]any{"input_tokens": u.input, "output_tokens": u.output}
-}
+// raw is the handler-result usage: input_tokens uncached, buckets beside it.
+func (u runUsage) raw() map[string]any { return kitbase.HandlerUsage(u.SpanUsage) }
 
 // runTools executes the requested calls and returns one role: tool message
 // per call. A call for a tool that was not offered is an error, never a
