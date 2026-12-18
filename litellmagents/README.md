@@ -109,6 +109,10 @@ if err != nil {
 out, err := g.Invoke(ctx, "I was double charged") // ErrNoBaseURL here without a proxy URL
 ```
 
+With `Context` set the adapter tracks `$ld:ai:graph:*` events and, for each entry into a node, its
+duration, generation and token events under that entry's own run id. A node that fails tracks
+`$ld:ai:generation:error` and the tokens it spent.
+
 ## Environment variables
 
 | Variable | Required | Description |
@@ -180,8 +184,10 @@ Behavior:
   credential and mock keys, is dropped.
 - Every turn resends the whole conversation (Chat Completions keeps no server-side state). After a
   handoff, the target's instructions replace the system message.
-- Usage is `input_tokens` / `output_tokens` summed over every turn (input already includes cached
-  tokens). Streaming requests usage in the final chunk.
+- Usage is `input_tokens` / `output_tokens` summed over every turn. When the proxy reports cached
+  tokens, the result lists them as `cache_read_input_tokens` and `input_tokens` is the uncached
+  part. The tokens of a call that fails after the provider reported
+  usage are counted. Streaming requests usage in the final chunk.
 - `gen_ai.provider.name` is the configured provider, lowercased (`aws.bedrock` for Bedrock), or `litellm` when unset.
 
 ## Differences from the JavaScript package

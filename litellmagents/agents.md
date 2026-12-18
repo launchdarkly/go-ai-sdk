@@ -18,6 +18,10 @@ for the OpenAI Agents SDK; this package supplies the agent type and the Chat Com
 | `handler_test.go` | Handler, connection, Bedrock id, tools, streaming, telemetry and usage-report tests. |
 | `parameters_test.go` | Allowlist and never-forwarded parameter tests. |
 | `graph_test.go` | Graph wrapper and native adapter tests. |
+| `graph_failure_test.go` | Native graph failure: spent tokens, failure labels, per-entry run ids, consumer panic. |
+| `spent_tokens_test.go` | Tokens of a failed call and cache reads. |
+| `auth_header_test.go` | Proxy authentication header tests. |
+| `provider_name_test.go` | `gen_ai.provider.name` tests. |
 | `README.md` | User-facing install, examples, environment, and API reference. |
 | `agents.md` | This file. |
 
@@ -67,15 +71,25 @@ func (*NativeGraph) Invoke(ctx, input string, opts ...aiserver.CallOption) (aise
 
 Handler spans: root `invoke_agent` (blocking and streaming), `gen_ai.system = litellm`,
 `gen_ai.provider.name` = the lowercased provider (`aws.bedrock` for Bedrock) or `litellm`, one `chat <sent model id>` child
-per turn and one `execute_tool <name>` child per tool call.
+per turn and one `execute_tool <name>` child per tool call. A panic in the stream consumer's loop
+body is the consumer stopping: the run's spans end abandoned (`launchdarkly.stream.abandoned`), not
+as a handler failure, and the panic reaches the caller.
 
 Native graph: the same structure and events as `openaiagents.ToOpenAIAgents` (see its
 agents.md): one agent per reachable node, a handoff per outgoing edge, node runs as children of
 the `launchdarkly.graph` span, `$ld:ai:graph:*` events only with `NativeGraphOptions.Context`. One
 proxy client serves every node; each node's model id is its own. A missing proxy, a failing
 `ClientFactory`, a rootless definition and a run error share one error path: the graph span is
-ERROR and `$ld:ai:graph:invocation_failure` is tracked. A nil or disabled definition returns
-before the span opens.
+ERROR, it carries `error.type` and, when the error has one, `http.response.status_code`, and
+`$ld:ai:graph:invocation_failure` is tracked. A nil or disabled definition returns before the span
+opens.
+
+Each entry into a node opens its node run under a call scope, so the node's `chat` and
+`execute_tool` spans carry the failure labels, and mints its own run id: a node visited twice has
+two. A node's `$ld:ai:duration:total`, `$ld:ai:generation:*`, `$ld:ai:tokens:*` and
+`$ld:ai:tool_call` events carry that entry's id; `$ld:ai:graph:*` events (including `node` and
+`handoff_*`) carry the graph's. A node that fails sends `$ld:ai:generation:error` and the tokens it
+spent before failing (`$ld:ai:tokens:*`, zeros skipped).
 
 ## OTel setup
 
@@ -91,7 +105,7 @@ Handler packages emit spans through the global tracer provider and do not config
 | `github.com/launchdarkly/go-ai-sdk/internal/agentloop` | The agent run loop: turns, tool and handoff execution, run hooks. |
 | `github.com/openai/openai-go/v3` | Chat Completions client pointed at the proxy. |
 | `github.com/launchdarkly/go-sdk-common/v3` | `ldcontext.Context`. |
-| `github.com/google/uuid` | Per-run ids for native graph events. |
+| `github.com/google/uuid` | The graph run id and a run id per node entry in native graph events. |
 | `go.opentelemetry.io/otel` | The native adapter's `launchdarkly.graph` span. |
 
 ## Common pitfalls
