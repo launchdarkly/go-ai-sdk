@@ -37,6 +37,10 @@ type judgeArgs struct {
 	// run is the run options of each judge's own call: zero, except on a
 	// shadow run (see judgeRun).
 	run bridge.RunOptions
+	// deferred builds tasks the application runs later with RunJudge and
+	// its own handlers. With no handlers passed, every judge is handed off;
+	// with some, a judge none of them covers is skipped, as when running.
+	deferred bool
 }
 
 func collapseMessages(cfg AiConfig) AiConfig {
@@ -165,7 +169,7 @@ func runJudge(ctx context.Context, a judgeArgs, j JudgeRef, results map[string]J
 	return withJudgeEvaluation(ctx, j.Key, a.parentTD, func(ctx context.Context, record func(float64, string)) error {
 		res, err := executeAndTrack(ctx, execArgs{
 			configKey: j.Key, config: effective, meta: jmeta, value: jvalue, userCtx: a.userCtx, handler: h,
-			userInput: a.output, graphKey: a.graphKey, run: a.run,
+			userInput: a.output, graphKey: a.graphKey, run: a.run, epoch: parentEpoch(a.parentTD),
 			// input is always sent ("" when there is none), so a rubric's {{input}}
 			// never renders as the literal placeholder.
 			variables: map[string]any{"message_history": history, "response_to_evaluate": a.output, "input": a.userInput},
@@ -192,6 +196,15 @@ func runJudge(ctx context.Context, a judgeArgs, j JudgeRef, results map[string]J
 		}
 		return nil
 	})
+}
+
+// parentEpoch is the client epoch the graded run began under: 0 (take the
+// current one) when it carried no shadow marker.
+func parentEpoch(td TrackData) uint64 {
+	if td.extra == nil {
+		return 0
+	}
+	return td.extra.epoch
 }
 
 // recoverJudgePanic runs one judge's whole step. With recoverIt, a panic
@@ -243,7 +256,10 @@ func buildJudgeTasks(ctx context.Context, a judgeArgs) ([]JudgeTask, error) {
 		}
 		mode := kitNormalizeMode(jmeta.Mode)
 		_, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, mode)
-		if !ok {
+		if !ok && (!a.deferred || len(a.handlers) > 0) {
+			if len(a.handlers) > 0 {
+				sdkLogger().Warn("Judge skipped: no handler covers its provider", "judgeKey", j.Key, "provider", jcfg.Provider.Name)
+			}
 			continue
 		}
 		tasks = append(tasks, JudgeTask{
@@ -289,7 +305,10 @@ func RunJudge(ctx context.Context, task JudgeTask, handlers []*ProviderHandler) 
 		return nil, nil
 	}
 	cfg := withoutOutputFormat(task.JudgeConfig) // a task from an older SDK may still carry it
-	if task.CollapseMessages {
+	// A messages judge on an agent handler gets its messages collapsed. The
+	// handler picked here decides, not task.CollapseMessages: the task may
+	// have been built with other handlers, or none.
+	if task.JudgeMode == ModeMessages && handlerMode(h) == ModeAgent {
 		cfg = collapseMessages(cfg)
 	}
 	vars := map[string]any{}

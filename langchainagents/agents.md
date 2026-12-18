@@ -31,7 +31,7 @@ var ErrRecursionLimit, ErrNoToolHandler, ErrEmptyResponse, ErrNoRoot, ErrNilGrap
 type ModelFactory func(cfg aiserver.AiConfig) (llms.Model, error)
 type Options struct{ Model llms.Model; ModelFactory ModelFactory; CaptureContent aiserver.ContentCapture }
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; ShadowTimeout; Variables; Handler Options }
 func LangChainAgents(ctx, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 func LangChainGraph(key string, options aiserver.GraphOptions, handler Options) (*aiserver.AgentGraph, error)
 type NativeGraphOptions struct{ ToolHandlers; ModelFactory func(*aiserver.GraphNode) (llms.Model, error); Context ldcontext.Context }
@@ -53,7 +53,7 @@ func (g *LangGraph) Invoke(ctx, input string, opts ...aiserver.CallOption) (aise
 ## Implementation details
 
 - **`config`** — `ModelConfig` applies the Bedrock `model.region` prefix; lowercased
-  `provider.name` is `gen_ai.provider.name` (`aws.bedrock` for `bedrock`; `gen_ai.system` is always `langchain`) and picks the built-in model. `handlerkit.ComposePrompt(req,
+  `provider.name` is `gen_ai.provider.name` (`aws.bedrock` for `bedrock`, `gcp.gemini` for `gemini`; `gen_ai.system` is always `langchain`) and picks the built-in model. `handlerkit.ComposePrompt(req,
   ModeAgent)` gives the system prompt (instructions win over system messages) and the turns.
   `outputFormat` (blocking only) appends `kitbase.OutputFormatInstruction` to the system prompt
   (best effort). `model.parameters` → `llms.CallOption`s; `model.custom` is never read.
@@ -92,8 +92,9 @@ func (g *LangGraph) Invoke(ctx, input string, opts ...aiserver.CallOption) (aise
   `$ld:ai:graph:handoff_success {sourceKey, targetKey}` or `:handoff_failure` when it failed;
   `$ld:ai:graph:duration:total` on every path; on success `$ld:ai:graph:total_tokens` (when > 0)
   and `$ld:ai:graph:invocation_success`; on error `$ld:ai:graph:invocation_failure`.
-  `$ld:ai:graph:*` events carry the graph's `TrackData` (as `aiserver.Graph`), per-node events the
-  node's. `$ld:ai:graph:path` is never tracked.
+  `$ld:ai:graph:*` events carry the graph's `TrackData` (as `aiserver.Graph`), per-node events
+  (including its tools' `$ld:ai:tool_call`) the node's, under a fresh run id per node entry: each
+  node is its own model call and is counted as its own run. `$ld:ai:graph:path` is never tracked.
 - **Spans** — handler: root `invoke_agent` (`gen_ai.operation.name = invoke_agent`),
   `chat <model>` / `execute_tool <name>` children. ToLangGraph: `launchdarkly.graph` with
   `launchdarkly.graph.key`, LD association attributes and the context identity, usage,

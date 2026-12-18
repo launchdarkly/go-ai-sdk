@@ -1,5 +1,5 @@
 // Package aiserver is the core LaunchDarkly AI SDK client for Go: AI Config
-// resolution, provider-handler routing, tracking, and judges.
+// resolution, provider-handler routing, tracking, judges, and shadow requests.
 package aiserver
 
 import (
@@ -119,8 +119,9 @@ type AiConfig struct {
 	OutputFormat        map[string]any      `json:"outputFormat,omitempty"`
 	Raw                 map[string]any      `json:"-"`
 
-	// skillToolsMerged is set by withSkillTools on the config it returns, so
-	// a second merge returns the config unchanged. Not public, not on the wire.
+	// skillToolsMerged is set by withSkillTools once a store was consulted
+	// for the config's skills, so a second merge returns the config
+	// unchanged. Not public, not on the wire.
 	skillToolsMerged bool
 }
 
@@ -134,7 +135,15 @@ type VariationMeta struct {
 	// TrackData when present.
 	ModelKey     string `json:"modelKey,omitempty"`
 	ModelVersion *int   `json:"modelVersion,omitempty"`
+	// ManagedInCode says whether a repository owns the variation (it is
+	// synced from code). Only an explicit false makes it LaunchDarkly-owned;
+	// nil (the field missing, or not a JSON boolean) and true are code-owned.
+	ManagedInCode *bool `json:"managedInCode,omitempty"`
 }
+
+// codeOwned reports whether the variation is owned by code: ManagedInCode is
+// nil or true.
+func (m VariationMeta) codeOwned() bool { return m.ManagedInCode == nil || *m.ManagedInCode }
 
 type InputDetails struct {
 	Uncached      float64 `json:"uncached"`
@@ -173,6 +182,10 @@ type TrackData struct {
 type extraTrackData struct {
 	fields map[string]any
 	shadow bool // every event sent with this data goes on its bridge.ShadowEventKey
+	// epoch is the client epoch the run began under. A shadow event is dropped
+	// when a later client has been installed, so a shadow that Shutdown
+	// cancelled never reports to the client initialized after it.
+	epoch uint64
 }
 
 // ToolHandler is a value in a toolHandlers map: a ToolFunc or a NativeTool.
@@ -213,13 +226,17 @@ type HandlerRequest struct {
 }
 
 // HandlerResult is `{ output?, usage? }`. Output is a string, or a decoded
-// JSON value for first-class structured output.
+// JSON value for first-class structured output. An InvokeFunc that fails
+// after the provider billed tokens may return Usage with its error; a
+// Config call then sends those tokens beside the error event.
 type HandlerResult struct {
 	Output any
 	Usage  map[string]any
 }
 
 // HandlerStreamEvent is a handler's stream item: Type "chunk" or "done".
+// The item that carries a stream's error may set Usage to the tokens spent
+// before it failed; a Config call then sends them beside the error event.
 type HandlerStreamEvent struct {
 	Type   EventType
 	Text   string
@@ -271,6 +288,9 @@ type ProviderResponse struct {
 	TrackData    TrackData              `json:"trackData"`
 	JudgeResults map[string]JudgeResult `json:"judgeResults,omitempty"` // nil when judges were skipped
 	JudgeTasks   []JudgeTask            `json:"judgeTasks,omitempty"`   // non-nil only when SkipJudges
+	// ShadowTasks are the sampled shadow requests, for RunShadow. Non-nil
+	// only when SkipShadows; nothing ran them.
+	ShadowTasks []ShadowTask `json:"shadowTasks,omitempty"`
 }
 
 // JudgeTask is a serialisable deferred judge.
@@ -299,6 +319,9 @@ type StreamEvent struct {
 	Response     string                 `json:"response,omitempty"`
 	Usage        TokenUsage             `json:"usage"`
 	JudgeResults map[string]JudgeResult `json:"judgeResults,omitempty"`
+	// ShadowTasks are the sampled shadow requests on the done event, for
+	// RunShadow. Non-nil only when SkipShadows; nothing ran them.
+	ShadowTasks []ShadowTask `json:"shadowTasks,omitempty"`
 }
 
 // EventType names a stream event. String constants still compare with it, so

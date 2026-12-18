@@ -72,13 +72,15 @@ key, like any tool. An exact duplicate across skills is offered once. If a skill
 tool on the variation, the variation's definition is offered, with a warning even when the two are
 identical, because the server rejects any key a variation shares with an attached skill; if two
 skills define one key differently, the first skill's is. Each of those logs a warning once per process. A skill that cannot
-be read adds no tools and the run goes on, with one warning per process per skill version; a miss
-while the store reports it has not initialized yet warns without using that up. With no store, nothing
-is added and nothing is logged. These reads report no usage event.
+be read adds no tools and the run goes on, with one warning per process per skill version and
+readiness state: once while the store reports it has not initialized yet, and once more after it
+has. With no store, nothing is added and nothing is logged. These reads report no usage event.
 
 The merge runs once per resolution. The node configs of `aiserver.ResolveGraph` (`GraphNode.Config`)
-include their skills' tools. Core marks a config it has merged, and merging a marked config again
-changes nothing, reads no skill and logs no conflict warning. The native graph adapters
+include their skills' tools. Core marks a config whose skills it read through a store, and merging a
+marked config again changes nothing, reads no skill and logs no conflict warning; a config resolved
+while no store was ready is returned unmarked, so a later call retries and a config resolved during
+startup still gets its skills' tools once the store is. The native graph adapters
 (`openaiagents`, `claudeagents`, `langchainagents`) always run each node's config through the same
 merge, so a `GraphNode.Config` you replace with an unmerged config still gets its skills' tools,
 and a merged one is offered as it is. `aiserver.InspectConfig` returns only the variation's own

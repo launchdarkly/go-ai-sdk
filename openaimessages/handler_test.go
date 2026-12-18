@@ -471,6 +471,21 @@ func assertRootTelemetry(t *testing.T, exp *tracetest.InMemoryExporter, wantIn, 
 	}
 }
 
+func TestReturnsCacheReadsSplitOutOfTheInclusiveInput(t *testing.T) {
+	h, _, _ := setup(t, response("resp_1", textOutput("hi"), 50, 30, 5))
+	res, err := h.Invoke(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"input_tokens": 20.0, "output_tokens": 5.0, "cache_read_input_tokens": 30.0, "cache_creation_input_tokens": 0.0}
+	if !reflect.DeepEqual(res.Usage, want) {
+		t.Errorf("usage = %v", res.Usage)
+	}
+	if u := handlerkit.ParseUsage(res.Usage); u.Input != 50 {
+		t.Errorf("parsed input = %v", u.Input)
+	}
+}
+
 // context identity is covered in TestThroughConfig.
 func TestTelemetry(t *testing.T) {
 	h, _, exp := setup(t, toolResp("resp_1", "a", `{}`), response("resp_2", textOutput("final"), 10, 4, 3))
@@ -689,7 +704,8 @@ func TestStream(t *testing.T) {
 			t.Fatalf("spans = %d", len(spans))
 		}
 		for _, s := range spans {
-			if attrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+			if a := attrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+				a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 				t.Errorf("%s: attrs %v status %v", s.Name(), attrs(s), s.Status().Code)
 			}
 		}
@@ -812,7 +828,7 @@ func TestModelParameters(t *testing.T) {
 
 // installClient makes fake the LD client with a fresh reported-usage set and
 // routes spans to exp.
-func installClient(t *testing.T, fake *fakeLD, exp *tracetest.InMemoryExporter) {
+func installClient(t *testing.T, fake aiserver.LDClient, exp *tracetest.InMemoryExporter) {
 	t.Helper()
 	_ = aiserver.Shutdown(bg)
 	if _, err := aiserver.InitWithClient(bg, fake, aiserver.InitOptions{OTLPEndpoint: "http://127.0.0.1:1/v1/traces"}); err != nil {

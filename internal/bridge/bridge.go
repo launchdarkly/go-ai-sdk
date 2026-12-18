@@ -55,6 +55,11 @@ type RunOptions struct {
 	ShadowEvents bool
 }
 
+// WaitShadows blocks until all background work (shadow requests, and a
+// code-defined run's judges) has finished.
+// Set by the core package at init; tests use it.
+var WaitShadows func()
+
 // ShadowEventPrefix is the namespace of every event a shadow run sends. It
 // is outside $ld:ai: so that nothing matching on $ld:ai: counts shadow
 // traffic.
@@ -184,8 +189,22 @@ var TrackNativeTool any
 // call on every node config. A config it has merged is returned unchanged.
 var MergeSkillTools any
 
-// SkillTools is func(key string, version int) []aiserver.Tool: the tools of
-// one attached skill, or nil when it cannot be resolved. Set by the skills
-// package at init, so it is nil unless skills is linked in; the core asserts
-// it at call time.
+// SkillTools is func(key string, version int) ([]aiserver.Tool, bool): the
+// tools of one attached skill, and whether a store was ready and read for
+// it. nil, false when no store is set or the store is not yet initialized,
+// so the caller can retry later; nil, true when a ready store was read but
+// the skill has no tools to offer. Set by the skills package at init, so it
+// is nil unless skills is linked in; the core asserts it at call time.
 var SkillTools any
+
+// RegisterErrorClassifier is func(name string, fn func(error) (errorType string, statusCode int, ok bool)).
+var RegisterErrorClassifier any
+
+// WithCallScope is func(context.Context) (context.Context, func() aiserver.TokenUsage).
+var WithCallScope any
+
+// TrackTokens is func(ldcontext.Context, aiserver.TrackData, aiserver.TokenUsage).
+var TrackTokens any
+
+// FailureAttributes is func(context.Context, error) []attribute.KeyValue.
+var FailureAttributes any

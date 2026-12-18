@@ -15,7 +15,9 @@ func TestEveryKitFunctionIsRegistered(t *testing.T) {
 		"TrackGraphEvent": TrackGraphEvent, "SelectHandler": SelectHandler, "ImageURL": ImageURL,
 		"ContentText": ContentText, "NodeTrackData": NodeTrackData, "GraphTrackData": GraphTrackData,
 		"GraphUserContext": GraphUserContext, "TrackNativeTool": TrackNativeTool,
-		"MergeSkillTools": MergeSkillTools,
+		"MergeSkillTools":         MergeSkillTools,
+		"RegisterErrorClassifier": RegisterErrorClassifier, "WithCallScope": WithCallScope,
+		"TrackTokens": TrackTokens, "FailureAttributes": FailureAttributes,
 	} {
 		if reflect.ValueOf(f).IsNil() {
 			t.Errorf("handlerkit.%s is nil: aiserver/kitexport.go does not register it with this type", name)

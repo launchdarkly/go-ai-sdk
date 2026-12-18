@@ -28,7 +28,7 @@ import (
 
 const (
 	PackageName    = "github.com/launchdarkly/go-ai-sdk/aiserver"
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.2.0" // x-release-please-version
 	sdkLanguage    = "go"
 )
 
@@ -68,6 +68,10 @@ var (
 	stateMu        sync.Mutex
 	client         LDClient
 	tracerProvider *sdktrace.TracerProvider
+
+	// beforeShutdownUnlock is a test seam, nil in production: Shutdown calls
+	// it with the lifecycle lock still held, just before releasing it.
+	beforeShutdownUnlock func()
 
 	// newLDClient is the seam tests replace: Go cannot intercept a module
 	// import the way JavaScript and Python test mocks do.
@@ -146,6 +150,7 @@ func setClient(c LDClient) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	client = c
+	clientEpoch++
 }
 
 // InitWithClient installs a pre-initialized client (BYOC). Go has no
@@ -171,6 +176,17 @@ func InitWithClient(ctx context.Context, c LDClient, opts InitOptions) (LDClient
 	return c, nil
 }
 
+// clientEpoch counts installed clients; stateMu guards it. A shadow event is
+// dropped when a later client has been installed since its run began.
+var clientEpoch uint64
+
+// clientAndEpoch returns the current client (nil if none) and its epoch.
+func clientAndEpoch() (LDClient, uint64) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return client, clientEpoch
+}
+
 // GetClient returns the singleton or an error if InitClient has not run.
 func GetClient() (LDClient, error) {
 	stateMu.Lock()
@@ -181,10 +197,42 @@ func GetClient() (LDClient, error) {
 	return client, nil
 }
 
-// Shutdown flushes and closes the client and tracer provider. Idempotent.
+// Shutdown cancels background work (judges and shadow requests) and waits
+// for it to record its cancelled failures, up to ctx's deadline and at most
+// 5 seconds, then flushes and closes the client and tracer provider.
+// Idempotent.
+//
+// A judge's or shadow's handler may call Shutdown, with its own ctx or
+// another: Shutdown does not wait for that handler's work, nor for other
+// handlers calling Shutdown at the same time, and cancels the caller's work
+// only once it is done. A handler is recognised by the goroutine the SDK
+// runs it on, so Shutdown called from an extra goroutine the handler
+// started waits for the handler's own work until the 5 second cap.
 func Shutdown(ctx context.Context) error {
+	self := callingWork()
+	leave := func() {}
+	if self != nil {
+		// Concurrent Shutdown callers that are background work do not wait
+		// for each other.
+		leave = enterShutdown(self)
+	}
 	lifecycleMu.Lock()
-	defer lifecycleMu.Unlock()
+	defer func() {
+		// The caller's own work, and so ctx when it is that work's, is
+		// cancelled last, after the hooks and the tracer provider have used
+		// ctx. It leaves the Shutdown callers before the lock is released:
+		// a Shutdown that takes the lock next then waits for this work,
+		// which is no longer blocked.
+		leave()
+		if self != nil {
+			self.cancel()
+		}
+		if beforeShutdownUnlock != nil {
+			beforeShutdownUnlock()
+		}
+		lifecycleMu.Unlock()
+	}()
+	stopBackground(ctx, self)
 	stateMu.Lock()
 	c, tp := client, tracerProvider
 	client, tracerProvider = nil, nil
@@ -433,4 +481,5 @@ func setClientForTest(c LDClient) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	client = c
+	clientEpoch++
 }

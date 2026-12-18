@@ -36,7 +36,7 @@ Check: `gofmt -l evaluations && go vet ./evaluations/ && go test -race ./evaluat
 type EvaluationsModule           // methods: Run(ctx, RunOptions) (*EvalRunResult, error), SDKKey() string, Tools() *ToolsClient
 type ToolsClient                 // method: Get(ctx, key string, impl aiserver.ToolHandler) (EvalTool, error)
 type EvalTool                    // methods: Source() ToolSource, Version() int, ProjectKey() string
-type InitEvaluationsOptions RunOptions GenerationConfig GenerationMode GenerationOverrides AIConfigRef ToolSource
+type InitEvaluationsOptions RunOptions GenerationConfig GenerationMode GenerationOverrides GitHubOptions AIConfigRef ToolSource
 type DatasetRow Dataset DatasetKey InlineRows Criterion Judge JudgeOptions Scorer ScorerOptions
 type ScorerFunc SuccessDirection EvalRunResult RunSummary CriterionSummary EvalVerdict APIError
 const GenerationModeCompletion GenerationModeAgent ToolSourceInline ToolSourceLibrary HigherIsBetter LowerIsBetter EvalVerdictPass EvalVerdictFail

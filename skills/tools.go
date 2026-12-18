@@ -16,25 +16,30 @@ func init() {
 }
 
 // skillTools returns the tools of one attached skill, read through the core
-// retrieval path so no usage is reported. With no store it returns nil
-// silently: a variation's skills may be in use for WriteSkills alone.
-func skillTools(key string, version int) []aiserver.Tool {
+// retrieval path so no usage is reported. The second value is false when no
+// store answered — none is set, or the one set is not yet initialized — so
+// the caller merges no tools but can retry once one is ready. A ready store
+// answers true even when the skill is unreadable or holds no tools: the
+// envelope never changes, so a retry would find the same answer.
+func skillTools(key string, version int) ([]aiserver.Tool, bool) {
 	s := currentStore()
 	if s == nil {
-		return nil
+		return nil, false
 	}
 	res := resolveFromStore(s, key, version)
 	if res.skill == nil {
 		msg := fmt.Sprintf("skill '%s' version %d adds no tools (%s): %s", safeKey(key), version, res.reason, res.err)
 		if !storeIsInitialized(s) {
-			// A miss before the store's first payload does not use up the warning.
-			currentLogger().Warn(msg, "skill_key", safeKey(key), "skill_version", version, "reason", string(res.reason))
-			return nil
+			// The store has not answered its first payload yet. This warns
+			// once for the skill in this state; once the store is ready, an
+			// unreadable skill warns once more on the unreadable kind.
+			warnOnce(toolWarning{key, version, "", warnNotReady}, msg, "reason", string(res.reason))
+			return nil, false
 		}
 		warnOnce(toolWarning{key, version, "", warnUnreadable}, msg, "reason", string(res.reason))
-		return nil
+		return nil, true
 	}
-	return res.skill.tools
+	return res.skill.tools, true
 }
 
 // decodeSkillTools reads an envelope's optional tools array with the
@@ -108,6 +113,7 @@ type toolWarning struct {
 
 const (
 	warnUnreadable = iota
+	warnNotReady   // the store is set but has not answered its first payload yet
 	warnNotArray
 	warnDropped
 	warnBadDescription
@@ -149,7 +155,8 @@ func toolLabel(i int, name string) string {
 }
 
 // cloneTools deep-copies tools so no caller shares a schema map, slice or
-// typed collection with a Skill.
+// typed collection with a Skill. A schema that holds a cycle is copied as a
+// cycle, never recursing without end.
 // It never returns nil.
 func cloneTools(tools []aiserver.Tool) []aiserver.Tool {
 	out := make([]aiserver.Tool, len(tools))
@@ -165,62 +172,111 @@ func deepCloneMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
+	c := &deepCloner{copies: map[uintptr]any{}}
+	return c.mapAny(m)
+}
+
+// deepCloner deep-copies one schema value. copies remembers every map and
+// slice it has already copied, keyed by the address of the original's
+// storage: a value reachable twice is copied once and shared inside the
+// copy, and a cycle is copied as a cycle instead of recursing until the
+// stack overflows. A hand-built schema from NewSkill or a custom SkillStore
+// can hold one; decoded envelopes cannot.
+type deepCloner struct {
+	copies map[uintptr]any
+}
+
+// remember records copy as the copy of v's storage, so a later revisit of
+// that storage inside the same clone returns it.
+func (c *deepCloner) remember(v reflect.Value, copy any) {
+	if p := v.Pointer(); p != 0 {
+		c.copies[p] = copy
+	}
+}
+
+func (c *deepCloner) mapAny(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
+	c.remember(reflect.ValueOf(m), out)
 	for k, v := range m {
-		out[k] = deepCloneValue(v)
+		out[k] = c.value(v)
 	}
 	return out
 }
 
-func deepCloneValue(v any) any {
+func (c *deepCloner) sliceAny(s []any) []any {
+	out := make([]any, len(s))
+	c.remember(reflect.ValueOf(s), out)
+	for i, e := range s {
+		out[i] = c.value(e)
+	}
+	return out
+}
+
+func (c *deepCloner) value(v any) any {
 	switch x := v.(type) {
 	case nil:
 		return nil
 	case map[string]any:
-		return deepCloneMap(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = deepCloneValue(e)
+		if x == nil {
+			return nil
 		}
-		return out
+		if cloned, ok := c.copies[reflect.ValueOf(x).Pointer()]; ok {
+			return cloned
+		}
+		return c.mapAny(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		if cloned, ok := c.copies[reflect.ValueOf(x).Pointer()]; ok {
+			return cloned
+		}
+		return c.sliceAny(x)
 	}
 	// A hand-built schema may hold typed collections ([]string,
 	// map[string]string, []map[string]any); copy them keeping their type.
-	return deepCloneReflect(reflect.ValueOf(v)).Interface()
+	return c.reflect(reflect.ValueOf(v)).Interface()
 }
 
-func deepCloneReflect(v reflect.Value) reflect.Value {
+func (c *deepCloner) reflect(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Interface:
 		if v.IsNil() {
 			return v
 		}
 		out := reflect.New(v.Type()).Elem()
-		out.Set(deepCloneReflect(v.Elem()))
+		out.Set(c.reflect(v.Elem()))
 		return out
 	case reflect.Map:
 		if v.IsNil() {
 			return v
 		}
+		if cloned, ok := c.copies[v.Pointer()]; ok {
+			return reflect.ValueOf(cloned)
+		}
 		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		c.remember(v, out.Interface())
 		for it := v.MapRange(); it.Next(); {
-			out.SetMapIndex(it.Key(), deepCloneReflect(it.Value()))
+			out.SetMapIndex(it.Key(), c.reflect(it.Value()))
 		}
 		return out
 	case reflect.Slice:
 		if v.IsNil() {
 			return v
 		}
+		if cloned, ok := c.copies[v.Pointer()]; ok {
+			return reflect.ValueOf(cloned)
+		}
 		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		c.remember(v, out.Interface())
 		for i := range v.Len() {
-			out.Index(i).Set(deepCloneReflect(v.Index(i)))
+			out.Index(i).Set(c.reflect(v.Index(i)))
 		}
 		return out
 	case reflect.Array:
 		out := reflect.New(v.Type()).Elem()
 		for i := range v.Len() {
-			out.Index(i).Set(deepCloneReflect(v.Index(i)))
+			out.Index(i).Set(c.reflect(v.Index(i)))
 		}
 		return out
 	}

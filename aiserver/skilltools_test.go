@@ -32,9 +32,9 @@ func withSkillToolsFake(t *testing.T, byPin map[skillPin][]Tool) *[]skillPin {
 	t.Helper()
 	var asked []skillPin
 	prev := bridge.SkillTools
-	bridge.SkillTools = func(key string, version int) []Tool {
+	bridge.SkillTools = func(key string, version int) ([]Tool, bool) {
 		asked = append(asked, skillPin{key, version})
-		return byPin[skillPin{key, version}]
+		return byPin[skillPin{key, version}], true
 	}
 	t.Cleanup(func() { bridge.SkillTools = prev; resetSkillToolWarnings() })
 	resetSkillToolWarnings()
@@ -132,7 +132,7 @@ func TestVariationAndSkillShareAToolKeyVariationWins(t *testing.T) {
 	}
 }
 
-// AIC-3975 rejects any key a variation shares with an attached skill, so an
+// The server rejects any key a variation shares with an attached skill, so an
 // identical definition warns too.
 func TestVariationAndSkillWithAnIdenticalToolStillWarn(t *testing.T) {
 	logs := captureLogs(t)
@@ -161,6 +161,63 @@ func TestMergingAMergedConfigReturnsItUnchanged(t *testing.T) {
 	}
 	if len(*asked) != 0 || logs.Len() != 0 {
 		t.Fatalf("second merge read skills %v, logged %q", *asked, logs)
+	}
+}
+
+// A config the merge consulted no store for — none is set, or the one set is
+// not yet initialized — is returned unmarked, so a later call retries, like
+// the other SDKs: a config resolved during startup still gets its skills'
+// tools once the store is ready.
+func TestUnreadStoreLeavesTheConfigUnmergedForARetry(t *testing.T) {
+	logs := captureLogs(t)
+	notReady := true
+	asked := 0
+	prev := bridge.SkillTools
+	bridge.SkillTools = func(key string, version int) ([]Tool, bool) {
+		asked++
+		if notReady {
+			return nil, false
+		}
+		return []Tool{skillTool("get-weather", "from skill")}, true
+	}
+	t.Cleanup(func() { bridge.SkillTools = prev; resetSkillToolWarnings() })
+	resetSkillToolWarnings()
+
+	early := withSkillTools("cfg", parsedWithSkills(t, ownTools("own"), s1))
+	if early.skillToolsMerged || len(early.Tools) != 1 || logs.Len() != 0 {
+		t.Fatalf("a config merged with no store must stay unmerged and unchanged: marked=%v tools=%v logs=%q",
+			early.skillToolsMerged, keys(early.Tools), logs.String())
+	}
+	notReady = false
+	late := withSkillTools("cfg", early)
+	if got := keys(late.Tools); !slices.Equal(got, []string{"get-weather", "own"}) || !late.skillToolsMerged {
+		t.Fatalf("the retry must add the skill's tools: %v", got)
+	}
+	if asked != 2 {
+		t.Fatalf("skills read %d times, want one per merge", asked)
+	}
+	// Once merged, the config is done: another call reads nothing.
+	resetSkillToolWarnings()
+	if again := withSkillTools("cfg", late); !reflect.DeepEqual(again, late) || asked != 2 {
+		t.Fatalf("a merged config must be returned unchanged: %+v", again.Tools)
+	}
+}
+
+// The skills package not being linked in is permanent, so such a config is
+// marked at once; the store itself being unset is not, so a config with
+// skills attached stays unmerged until one answers.
+func TestNoSkillsPackageMarksNoStoreDoesNot(t *testing.T) {
+	prev := bridge.SkillTools
+	bridge.SkillTools = func(string, int) ([]Tool, bool) { return nil, false }
+	t.Cleanup(func() { bridge.SkillTools = prev; resetSkillToolWarnings() })
+	resetSkillToolWarnings()
+	cfg := parsedWithSkills(t, nil, s1)
+	if got := withSkillTools("cfg", cfg); got.skillToolsMerged || got.Tools != nil {
+		t.Fatalf("no store: the config must stay unmerged: marked=%v tools=%v", got.skillToolsMerged, keys(got.Tools))
+	}
+	bridge.SkillTools = nil
+	if got := withSkillTools("cfg", parsedWithSkills(t, nil, s1)); !got.skillToolsMerged || got.Tools != nil {
+		t.Fatalf("no skills package: the config is done at once: marked=%v tools=%v", got.skillToolsMerged, keys(got.Tools))
 	}
 }
 

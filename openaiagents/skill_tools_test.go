@@ -44,7 +44,7 @@ func TestToOpenAIAgentsOffersANodesSkillTools(t *testing.T) {
 			handlers := handlersFor(&calls)
 			handlers["get-weather"] = tool(func(map[string]any) (any, error) { return "sunny", nil })
 			g := must(ToOpenAIAgents(def, &NativeGraphOptions{ToolHandlers: handlers}))
-			agents, err := g.buildAgents(bg, nil, "run", false)
+			agents, err := g.buildAgents(bg, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,7 +96,7 @@ func TestNativeToolUnderASkillToolKeyIsHosted(t *testing.T) {
 		"tools": []any{map[string]any{"type": "function", "name": "web", "parameters": map[string]any{"type": "object"}}},
 	}}))
 	handlers := map[string]aiserver.ToolHandler{"web": &aiserver.NativeTool{ToolName: "web_search"}}
-	agents, err := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{ToolHandlers: handlers})).buildAgents(bg, nil, "run", false)
+	agents, err := must(ToOpenAIAgents(resolve(t, ld, "g"), &NativeGraphOptions{ToolHandlers: handlers})).buildAgents(bg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

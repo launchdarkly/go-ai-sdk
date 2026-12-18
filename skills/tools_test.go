@@ -134,7 +134,8 @@ func TestReturnedToolsShareNoStateWithTheStore(t *testing.T) {
 	check("the same Skill", s.Tools())
 	again, _ := GetSkill("pdf", 1)
 	check("a second GetSkill", again.Tools())
-	check("the tools a handler is offered", skillTools("pdf", 1))
+	offered, _ := skillTools("pdf", 1)
+	check("the tools a handler is offered", offered)
 	if raw["tools"].([]any)[0].(map[string]any)["parameters"].(map[string]any)["type"] != "object" {
 		t.Fatal("the store's raw object changed")
 	}
@@ -200,6 +201,59 @@ func TestHandBuiltSkillSharesNoTypedCollections(t *testing.T) {
 	mutate(got[0].CustomParameters)
 	if again := s.Tools(); !reflect.DeepEqual(again[0].Parameters, params()) || !reflect.DeepEqual(again[0].CustomParameters, params()) {
 		t.Fatalf("Tools shares its result: %#v", again[0])
+	}
+}
+
+// A hand-built schema can hold a cycle (NewSkill input, or a custom
+// SkillStore's envelope). The clone follows it as a cycle instead of
+// recursing until the stack overflows, and shares no storage with its source.
+func TestCyclicSchemaIsClonedAsACycle(t *testing.T) {
+	_, _ = setup(t)
+	cyclic := func() map[string]any {
+		m := map[string]any{"type": "object"}
+		m["properties"] = map[string]any{"self": m, "list": []any{m}}
+		return m
+	}
+	clone := func(name string, got map[string]any) {
+		t.Helper()
+		if got == nil {
+			t.Fatalf("%s: no parameters", name)
+		}
+		inner := got["properties"].(map[string]any)["self"].(map[string]any)
+		if reflect.ValueOf(inner).Pointer() != reflect.ValueOf(got).Pointer() {
+			t.Fatalf("%s: the cycle must be cloned as a cycle: %v", name, got)
+		}
+		if inList := got["properties"].(map[string]any)["list"].([]any)[0].(map[string]any); reflect.ValueOf(inList).Pointer() != reflect.ValueOf(got).Pointer() {
+			t.Fatalf("%s: a value reachable twice must be cloned once and shared inside the copy: %v", name, got)
+		}
+	}
+	in := []aiserver.Tool{{Name: "a", Type: "function", Parameters: cyclic(), CustomParameters: cyclic()}}
+	s := NewSkill(SkillFields{Key: "pdf", Version: 1, Content: []byte("x"), ContentHash: sha("x"), Tools: in})
+	clone("NewSkill input", s.Tools()[0].Parameters)
+	got := s.Tools()
+	clone("Tools result", got[0].Parameters)
+	if reflect.ValueOf(got[0].Parameters).Pointer() == reflect.ValueOf(in[0].Parameters).Pointer() {
+		t.Fatal("Tools result shares its map with the NewSkill input")
+	}
+}
+
+// decodeSkillTools, the store path a custom SkillStore reaches, clones a
+// cyclic schema the same way.
+func TestDecodeSkillToolsClonesACyclicSchema(t *testing.T) {
+	_, _ = setup(t)
+	m := map[string]any{"type": "object"}
+	m["properties"] = map[string]any{"self": m}
+	tools := decodeSkillTools("pdf", 1, []any{map[string]any{"name": "a", "type": "function", "parameters": m}}, true)
+	if len(tools) != 1 {
+		t.Fatalf("tools = %v", tools)
+	}
+	got := tools[0].Parameters
+	inner := got["properties"].(map[string]any)["self"].(map[string]any)
+	if reflect.ValueOf(inner).Pointer() != reflect.ValueOf(got).Pointer() {
+		t.Fatalf("the cycle must be cloned as a cycle: %v", got)
+	}
+	if reflect.ValueOf(got).Pointer() == reflect.ValueOf(m).Pointer() {
+		t.Fatal("the clone shares its map with the store's envelope")
 	}
 }
 
@@ -281,7 +335,7 @@ func TestADropWarnsOncePerProcess(t *testing.T) {
 	storeOf(rawSkillWithTools("pdf", 1, "x", []any{map[string]any{"name": "bad"}}))
 	_, _ = GetSkill("pdf", 1)
 	_, _ = GetSkill("pdf", 1)
-	_ = skillTools("pdf", 1)
+	_, _ = skillTools("pdf", 1)
 	if w := warnings(logs); len(w) != 1 {
 		t.Fatalf("want one warning, got %v", logs.all())
 	}
@@ -334,7 +388,7 @@ func TestFDv2EnvelopeHoldsToolsAsDelivered(t *testing.T) {
 // "Offering skill tools to the provider": the bridge hook core calls.
 
 func TestBridgeSkillToolsIsRegistered(t *testing.T) {
-	if _, ok := bridge.SkillTools.(func(string, int) []aiserver.Tool); !ok {
+	if _, ok := bridge.SkillTools.(func(string, int) ([]aiserver.Tool, bool)); !ok {
 		t.Fatal("skills does not register bridge.SkillTools with the type the core asserts")
 	}
 }
@@ -342,15 +396,17 @@ func TestBridgeSkillToolsIsRegistered(t *testing.T) {
 func TestSkillToolsReadsThePinnedVersion(t *testing.T) {
 	_, _ = setup(t)
 	storeOf(rawSkillWithTools("s1", 3, "x", []any{toolEntry("v3")}), rawSkillWithTools("s1", 4, "y", []any{toolEntry("v4")}))
-	if got := toolNames(skillTools("s1", 3)); !slices.Equal(got, []string{"v3"}) {
+	got, ready := skillTools("s1", 3)
+	if !ready || !slices.Equal(toolNames(got), []string{"v3"}) {
 		t.Fatalf("tools = %v", got)
 	}
 }
 
 func TestNoSkillStoreMeansNoSkillToolsAndNoWarning(t *testing.T) {
 	_, logs := setup(t)
-	if got := skillTools("pdf", 1); got != nil || len(logs.all()) != 0 {
-		t.Fatalf("tools = %v, logs = %v", got, logs.all())
+	got, ready := skillTools("pdf", 1)
+	if got != nil || ready || len(logs.all()) != 0 {
+		t.Fatalf("tools = %v ready = %v, logs = %v", got, ready, logs.all())
 	}
 }
 
@@ -374,8 +430,9 @@ func TestASkillThatCannotBeReadAddsNoTools(t *testing.T) {
 			rec, logs := setup(t)
 			SetSkillStore(c.store)
 			for range 2 { // two runs, one warning
-				if got := skillTools("pdf", c.version); got != nil {
-					t.Fatalf("tools = %v", got)
+				got, ready := skillTools("pdf", c.version)
+				if got != nil || !ready {
+					t.Fatalf("tools = %v ready = %v", got, ready)
 				}
 			}
 			w := warnings(logs)
@@ -417,17 +474,25 @@ func TestWronglyTypedOptionalToolFieldsAreDroppedWithAWarning(t *testing.T) {
 	noIntegritySignal(t, rec, logs)
 }
 
-// A miss before the store's first payload does not use up the once-per-process
-// warning (§3.21 readiness probe).
-func TestUnreadableSkillBeforeInitDoesNotUseUpTheWarning(t *testing.T) {
+// The unreadable-skill warning fires once per (key, version, readiness), like
+// the other SDKs: once while the store is not yet initialized, and once more
+// once it is (§3.21 readiness probe).
+func TestUnreadableSkillWarnsOncePerReadinessState(t *testing.T) {
 	_, logs := setup(t)
 	p := &probeStore{SkillStore: NewInMemorySkillStore(nil)}
 	SetSkillStore(p)
-	_ = skillTools("pdf", 1) // before init
+	for range 2 { // before init: one warning, and the store is not yet consulted
+		if ts, ready := skillTools("pdf", 1); ts != nil || ready {
+			t.Fatalf("before init: tools = %v ready = %v", ts, ready)
+		}
+	}
 	p.ready = true
-	_ = skillTools("pdf", 1) // after init
-	_ = skillTools("pdf", 1) // after init again: already warned
+	for range 2 { // after init: one more warning, now on the ready kind
+		if ts, ready := skillTools("pdf", 1); ts != nil || !ready {
+			t.Fatalf("after init: tools = %v ready = %v", ts, ready)
+		}
+	}
 	if w := warnings(logs); len(w) != 2 || w[0].attrs["reason"] != string(ReasonAbsent) || w[1].attrs["reason"] != string(ReasonAbsent) {
-		t.Fatalf("want a warning before init and one after, got %v", logs.all())
+		t.Fatalf("want one warning per readiness state, got %v", logs.all())
 	}
 }
