@@ -93,6 +93,8 @@ func judge(ctx context.Context, req aiserver.HandlerRequest) (aiserver.HandlerRe
 		answer := resp.Answers[q.Key]
 		score, err := scoreFromAnswer(q, answer)
 		if err != nil {
+			// The call already spent these tokens; a failed turn reports them.
+			run.AddUsage(kitbase.Partial(spanUsage(resp.Usage)))
 			run.Fail(err)
 			return aiserver.HandlerResult{}, err
 		}

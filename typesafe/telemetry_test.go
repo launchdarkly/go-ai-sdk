@@ -372,3 +372,26 @@ func TestContextIdentity(t *testing.T) {
 		}
 	}
 }
+
+// A 200 whose answer cannot be parsed still spent the tokens System One
+// reported: the invoke errors and the usage is on the span.
+func TestFailedAnswerKeepsReportedUsage(t *testing.T) {
+	newJev(t, ok(`{}`, 111, 22))
+	exp := tracetest.NewInMemoryExporter()
+	installClient(t, &fakeLD{}, exp)
+	_, err := invoke(t, aiserver.HandlerRequest{Config: configOf(t, judgeVariation("jev-latest", classifiers))})
+	if err == nil {
+		t.Fatal("want the answer error")
+	}
+	for _, s := range exp.GetSpans().Snapshots() {
+		if s.Name() != SpanName {
+			continue
+		}
+		a := attrs(s)
+		if a["gen_ai.usage.input_tokens"] != "111" || a["gen_ai.usage.output_tokens"] != "22" {
+			t.Errorf("root usage = input %q output %q, want 111 and 22", a["gen_ai.usage.input_tokens"], a["gen_ai.usage.output_tokens"])
+		}
+		return
+	}
+	t.Fatal("no root span")
+}
