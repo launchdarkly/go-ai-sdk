@@ -149,11 +149,13 @@ type Options struct {
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
 
 type InvokeOptions struct {
-	ToolHandlers map[string]aiserver.ToolHandler
-	Registry     *aiserver.Registry
-	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	ToolHandlers  map[string]aiserver.ToolHandler
+	Registry      *aiserver.Registry
+	SkipJudges    bool
+	SkipShadows   bool
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 func OpenCodeAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 

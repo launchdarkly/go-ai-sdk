@@ -597,3 +597,28 @@ func jsonString(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+// OpenCodeAgents forwards the core SkipShadows and ShadowTimeout options: with
+// SkipShadows the sampled shadow comes back as a task instead of running.
+func TestOpenCodeAgentsForwardsShadowOptions(t *testing.T) {
+	shadow := agentVariation("Shadow.", nil)
+	shadow["_ldMeta"] = map[string]any{"enabled": true, "variationKey": "shadow-v", "version": 1, "mode": "agent"}
+	served := agentVariation("Answer.", map[string]any{"shadowConfiguration": map[string]any{
+		"shadows": map[string]any{"fallthrough": []any{map[string]any{
+			"id": "s-1", "variationKey": "shadow-v", "samplingRate": 1.0,
+			"endsAt": time.Now().Add(time.Hour).UnixMilli(), "ownerKind": "member", "ownerId": "m-1"}}},
+		"variations": map[string]any{"shadow-v": shadow},
+	}})
+	setup(t, map[string]any{"cfg": served})
+	f := newFake(t, fakeSpec{Calls: [][]map[string]any{reply("the answer", 1, 1)}})
+	res, err := OpenCodeAgents(bg, "cfg", "q", user, &InvokeOptions{Handler: f.options(), SkipShadows: true, ShadowTimeout: time.Minute})
+	if err != nil || res.Response != "the answer" {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	if len(res.ShadowTasks) != 1 || res.ShadowTasks[0].ShadowRequestID != "s-1" {
+		t.Errorf("shadow tasks = %+v, want the one sampled shadow", res.ShadowTasks)
+	}
+	if n := len(f.states(t)); n != 1 {
+		t.Errorf("processes = %d, want only the served call (the shadow must not run)", n)
+	}
+}

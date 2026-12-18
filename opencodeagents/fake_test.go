@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+	"github.com/launchdarkly/go-sdk-common/v3/ldreason"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -555,6 +556,13 @@ func (f *fakeLD) JSONVariation(key string, _ ldcontext.Context, def ldvalue.Valu
 	}
 	b, _ := json.Marshal(v)
 	return ldvalue.Parse(b), nil
+}
+
+// JSONVariationDetail lets Config read the reason, so shadow requests can be
+// selected; every variation is served by the fallthrough.
+func (f *fakeLD) JSONVariationDetail(key string, c ldcontext.Context, def ldvalue.Value) (ldvalue.Value, ldreason.EvaluationDetail, error) {
+	v, err := f.JSONVariation(key, c, def)
+	return v, ldreason.NewEvaluationDetail(v, 0, ldreason.NewEvalReasonFallthrough()), err
 }
 
 func (f *fakeLD) TrackMetric(event string, _ ldcontext.Context, _ float64, data ldvalue.Value) error {

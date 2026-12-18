@@ -125,6 +125,12 @@ type InvokeOptions struct {
 	Registry *aiserver.Registry
 	// SkipJudges returns judge tasks instead of running judges.
 	SkipJudges bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are forwarded to Invoke, not to the config.
 	Variables map[string]any
 	// Handler configures the handler built for this call. Its required
@@ -146,6 +152,7 @@ func OpenCodeAgents(ctx context.Context, configKey, userInput string, userCtx ld
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
