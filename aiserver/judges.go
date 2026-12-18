@@ -2,6 +2,7 @@ package aiserver
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 
+	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/judging"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
@@ -26,6 +28,19 @@ type judgeArgs struct {
 	parentTD   TrackData
 	graphKey   string
 	trajectory string
+	// existingClient resolves judges on the initialized client, never
+	// starting one.
+	existingClient bool
+	// logErrors logs a failed judge and runs the rest instead of returning
+	// the failure.
+	logErrors bool
+	// run is the run options of each judge's own call: zero, except on a
+	// shadow run (see judgeRun).
+	run bridge.RunOptions
+	// deferred builds tasks the application runs later with RunJudge and
+	// its own handlers. With no handlers passed, every judge is handed off;
+	// with some, a judge none of them covers is skipped, as when running.
+	deferred bool
 }
 
 func collapseMessages(cfg AiConfig) AiConfig {
@@ -91,8 +106,8 @@ func activeJudges(cfg AiConfig) []JudgeRef {
 // already produced and paid for, so a judge that cannot be resolved (most
 // often one toggled off in LaunchDarkly) is logged and skipped rather than
 // failing the call, as in the JavaScript SDK.
-func resolveJudge(ctx context.Context, key string, userCtx ldcontext.Context) (AiConfig, VariationMeta, ldvalue.Value, bool) {
-	cfg, meta, value, err := extractVariation(ctx, key, userCtx, nil, false)
+func resolveJudge(ctx context.Context, key string, userCtx ldcontext.Context, existingClient bool) (AiConfig, VariationMeta, ldvalue.Value, bool) {
+	cfg, meta, value, err := extractVariation(ctx, key, userCtx, nil, existingClient)
 	if err != nil {
 		sdkLogger().Error("judge skipped: its config could not be resolved", "judge", key, "error", err)
 		return AiConfig{}, VariationMeta{}, ldvalue.Null(), false
@@ -120,68 +135,107 @@ func withoutOutputFormat(cfg AiConfig) AiConfig {
 func runJudges(ctx context.Context, a judgeArgs) (map[string]JudgeResult, error) {
 	results := map[string]JudgeResult{}
 	for _, j := range activeJudges(a.cfg) {
-		jcfg, jmeta, jvalue, ok := resolveJudge(ctx, j.Key, a.userCtx)
-		if !ok {
-			continue
-		}
-		h, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, kitNormalizeMode(jmeta.Mode))
-		if !ok {
-			continue
-		}
-		effective := jcfg
-		if collapse {
-			effective = collapseMessages(jcfg)
-		}
-		history := judging.BuildMessageHistory(a.userInput, a.trajectory, a.output)
-		err := withJudgeEvaluation(ctx, j.Key, a.parentTD, func(ctx context.Context, record func(string, float64, string)) error {
-			res, err := executeAndTrack(ctx, execArgs{
-				configKey: j.Key, config: effective, meta: jmeta, value: jvalue, userCtx: a.userCtx, handler: h,
-				userInput: a.output, graphKey: a.graphKey,
-				// input is always sent ("" when there is none), so a rubric's {{input}}
-				// never renders as the literal placeholder.
-				variables: map[string]any{"message_history": history, "response_to_evaluate": a.output, "input": a.userInput},
-			})
-			if err != nil {
-				return err
-			}
-			entries, terr := judging.TypesafeEntries(res.Output)
-			if terr != nil {
-				sdkLogger().Error("judge returned invalid output", "judge", j.Key, "error", terr)
-				return nil
-			}
-			// One TypeSafe call: every label gets the call's full usage and is
-			// tracked on its own eventKey, never on evaluationMetricKey.
-			for _, e := range entries {
-				key := j.Key + "." + e.Key
-				results[key] = JudgeResult{Score: e.Score, Response: e.Reason, Usage: res.Usage, EventKey: e.EventKey}
-				record(key, e.Score, judgeExplanation(h, e.Reason))
-				td := a.parentTD
-				td.JudgeConfigKey = key
-				track(e.EventKey, a.userCtx, td, e.Score)
-			}
-			if entries != nil {
-				return nil
-			}
-			rawScore, reasoning, perr := judging.ParseVerdict(res.Output)
-			score, numeric := judging.NumericScore(rawScore)
-			if perr != nil || !numeric {
-				sdkLogger().Error("judge returned invalid output", "judge", j.Key)
-				return nil
-			}
-			results[j.Key] = JudgeResult{Score: score, Response: reasoning, Usage: res.Usage}
-			record("", score, judgeExplanation(h, reasoning))
-			if jcfg.EvaluationMetricKey != "" {
-				td := a.parentTD
-				td.JudgeConfigKey = j.Key
-				track(jcfg.EvaluationMetricKey, a.userCtx, td, score)
-			}
-			return nil
+		err := recoverJudgePanic(a.logErrors, func() error {
+			return runJudge(ctx, a, j, results)
 		})
+		if err != nil && a.logErrors {
+			sdkLogger().Error("judge failed", "judge", j.Key, "error", err)
+			continue
+		}
 		if err != nil {
 			return results, err
 		}
 	}
 	return results, nil
+}
+
+// runJudge is one judge's whole step: resolve its config, pick its handler,
+// build its input, run it, and record a numeric verdict in results. A judge
+// that cannot be resolved or has no handler is skipped with a nil error.
+func runJudge(ctx context.Context, a judgeArgs, j JudgeRef, results map[string]JudgeResult) error {
+	jcfg, jmeta, jvalue, ok := resolveJudge(ctx, j.Key, a.userCtx, a.existingClient)
+	if !ok {
+		return nil
+	}
+	h, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, kitNormalizeMode(jmeta.Mode))
+	if !ok {
+		return nil
+	}
+	effective := jcfg
+	if collapse {
+		effective = collapseMessages(jcfg)
+	}
+	history := judging.BuildMessageHistory(a.userInput, a.trajectory, a.output)
+	return withJudgeEvaluation(ctx, j.Key, a.parentTD, func(ctx context.Context, record func(string, float64, string)) error {
+		res, err := executeAndTrack(ctx, execArgs{
+			configKey: j.Key, config: effective, meta: jmeta, value: jvalue, userCtx: a.userCtx, handler: h,
+			userInput: a.output, graphKey: a.graphKey, run: a.run, epoch: parentEpoch(a.parentTD),
+			// input is always sent ("" when there is none), so a rubric's {{input}}
+			// never renders as the literal placeholder.
+			variables: map[string]any{"message_history": history, "response_to_evaluate": a.output, "input": a.userInput},
+		})
+		if err != nil {
+			return err
+		}
+		entries, terr := judging.TypesafeEntries(res.Output)
+		if terr != nil {
+			sdkLogger().Error("judge returned invalid output", "judge", j.Key, "error", terr)
+			return nil
+		}
+		// One TypeSafe call: every label gets the call's full usage and is
+		// tracked on its own eventKey, never on evaluationMetricKey.
+		for _, e := range entries {
+			key := j.Key + "." + e.Key
+			results[key] = JudgeResult{Score: e.Score, Response: e.Reason, Usage: res.Usage, EventKey: e.EventKey}
+			record(key, e.Score, judgeExplanation(h, e.Reason))
+			td := a.parentTD
+			td.JudgeConfigKey = key
+			track(e.EventKey, a.userCtx, td, e.Score)
+		}
+		if entries != nil {
+			return nil
+		}
+		rawScore, reasoning, perr := judging.ParseVerdict(res.Output)
+		score, numeric := judging.NumericScore(rawScore)
+		if perr != nil || !numeric {
+			sdkLogger().Error("judge returned invalid output", "judge", j.Key)
+			return nil
+		}
+		results[j.Key] = JudgeResult{Score: score, Response: reasoning, Usage: res.Usage}
+		record("", score, judgeExplanation(h, reasoning))
+		if jcfg.EvaluationMetricKey != "" {
+			td := a.parentTD
+			td.JudgeConfigKey = j.Key
+			track(jcfg.EvaluationMetricKey, a.userCtx, td, score)
+		}
+		return nil
+	})
+}
+
+// parentEpoch is the client epoch the graded run began under: 0 (take the
+// current one) when it carried no shadow marker.
+func parentEpoch(td TrackData) uint64 {
+	if td.extra == nil {
+		return 0
+	}
+	return td.extra.epoch
+}
+
+// recoverJudgePanic runs one judge's whole step. With recoverIt, a panic
+// anywhere in it (resolving the judge, picking its handler, building its
+// input, or the run) becomes that judge's error, so the caller logs it and
+// runs the other judges, as JS and Python do. A panic in the run was already
+// tracked as a failed generation by trackPanic before it reached here.
+// Without recoverIt, the panic propagates as before.
+func recoverJudgePanic(recoverIt bool, run func() error) (err error) {
+	if recoverIt {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("judge panicked: %v", r)
+			}
+		}()
+	}
+	return run()
 }
 
 // buildJudgeTasksArgs are the inputs to buildJudgeTasksFromArgs: the parent
@@ -210,13 +264,16 @@ func buildJudgeTasksFromArgs(ctx context.Context, args buildJudgeTasksArgs) ([]J
 func buildJudgeTasks(ctx context.Context, a judgeArgs) ([]JudgeTask, error) {
 	tasks := []JudgeTask{}
 	for _, j := range activeJudges(a.cfg) {
-		jcfg, jmeta, jvalue, ok := resolveJudge(ctx, j.Key, a.userCtx)
+		jcfg, jmeta, jvalue, ok := resolveJudge(ctx, j.Key, a.userCtx, a.existingClient)
 		if !ok {
 			continue
 		}
 		mode := kitNormalizeMode(jmeta.Mode)
 		_, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, mode)
-		if !ok {
+		if !ok && (!a.deferred || len(a.handlers) > 0) {
+			if len(a.handlers) > 0 {
+				sdkLogger().Warn("Judge skipped: no handler covers its provider", "judgeKey", j.Key, "provider", jcfg.Provider.Name)
+			}
 			continue
 		}
 		tasks = append(tasks, JudgeTask{
@@ -289,7 +346,10 @@ func RunJudge(ctx context.Context, task JudgeTask, handlers []*ProviderHandler) 
 		return nil, nil
 	}
 	cfg := withoutOutputFormat(task.JudgeConfig) // a task from an older SDK may still carry it
-	if task.CollapseMessages {
+	// A messages judge on an agent handler gets its messages collapsed. The
+	// handler picked here decides, not task.CollapseMessages: the task may
+	// have been built with other handlers, or none.
+	if task.JudgeMode == ModeMessages && handlerMode(h) == ModeAgent {
 		cfg = collapseMessages(cfg)
 	}
 	vars := map[string]any{}

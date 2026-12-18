@@ -216,6 +216,9 @@ func (m *EvaluationsModule) prepare(a RunOptions) (*runState, error) {
 		}
 		r.criteria = a.Criteria
 	}
+	if err := validateGitHub(a.GitHub); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 

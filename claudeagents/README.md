@@ -140,7 +140,8 @@ Put a sentinel in `ToolHandlers` under a config tool key. Each model call of the
 Confinement: a file path may be relative to `WorkDir` or absolute inside it; `..` is rejected,
 and every file operation goes through `os.Root`, so a symlink that points outside `WorkDir` (file
 or parent directory) is refused. Any tool failure, including a refused path, goes back to the
-model as an `is_error` tool result and marks the span ERROR; it does not fail the run. Config
+model as an `is_error` tool result and marks the span ERROR with `error.type` `tool_error`
+(the error text is not written as the span's result); it does not fail the run. Config
 errors fail the run before the first provider call: a `NativeTool` with any other `ToolName`
 (`ErrUnsupportedNativeTool`), a `WorkDir` that cannot be opened, or a function tool whose key
 equals a built-in's name.
@@ -176,11 +177,13 @@ type Options struct {
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
 
 type InvokeOptions struct {
-	ToolHandlers map[string]aiserver.ToolHandler
-	Registry     *aiserver.Registry
-	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	ToolHandlers  map[string]aiserver.ToolHandler
+	Registry      *aiserver.Registry
+	SkipJudges    bool
+	SkipShadows   bool
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 func ClaudeAgents(ctx, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 
@@ -194,6 +197,8 @@ func (*GraphRunner) Invoke(ctx, input string, opts ...aiserver.CallOption) (aise
 var ClaudeBash, ClaudeRead, ClaudeEdit, ClaudeWrite, ClaudeGlob, ClaudeGrep,
 	ClaudeWebFetch, ClaudeWebSearch, ClaudeTodoWrite, ClaudeNotebookEdit *aiserver.NativeTool
 ```
+
+`ClaudeAgents` runs the config's sampled shadow requests in the background, each bounded by `ShadowTimeout` (zero means 30 seconds; a negative value is an error). It passes only its own handler, so a shadow on another provider or mode runs only if `Registry` has a handler for it, and is otherwise skipped with a debug log.
 
 Blocking output is the last model response's text (the Agent SDK `result`). A streamed run's
 `done` output is every turn's text concatenated. `config.outputFormat` is appended to the

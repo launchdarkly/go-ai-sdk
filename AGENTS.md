@@ -9,14 +9,16 @@ Internals follow Go idiom (see [Language idioms](#language-idioms)).
 
 ```
 Tier 0  aiserver                 core: no provider SDK imports
-        experimental/shadowrequests  experimental: shadow requests
+        experimental/shadowrequests  deprecated: wrappers over the core shadow requests
         internal/{bridge,trajectory,judging}   shared internals
         internal/kitbase     type-free handler-kit helpers (SpanUsage, HandlerSpanOptions, Run, ...); imports nothing from aiserver
         internal/handlerkit  typed access to the handler kit that stays unexported in aiserver; imports aiserver, never imported by it
+        internal/conndiag    test-only: on a failed test, logs who closed each client connection (imported by _test.go files only)
 Tier 1  claudemessages openaimessages bedrockmessages langchainmessages
         claudeagents   openaiagents   bedrockagents
         internal/{anthropicwire,openaiwire,bedrockwire}  provider wire helpers for each provider's messages/agents pair; bedrockwire is also used by llms and langchainwire
-        internal/langchainwire  LangChain wire helper for langchainmessages/langchainagents; builds the built-in llms models (imports llms and internal/bedrockwire, plus the anthropic/openai option packages and bedrockruntime for retries)
+        internal/procgroup  runs a child in its own process group, killed as a group on cancel (Unix; no-op elsewhere)
+        internal/langchainwire  LangChain wire helper for langchainmessages/langchainagents; builds the built-in llms models (imports llms and internal/bedrockwire, plus the anthropic/openai option packages, bedrockruntime and genai for retries)
         skills         Agent Skills (core; imports aiserver and golang.org/x/sys, no provider SDK)
         evaluations    Evaluations from Code (core; imports aiserver and golang.org/x/text, no provider SDK)
         typesafe       TypeSafe Jev judge handler (imports aiserver; calls the System One REST API with net/http, no provider SDK)
@@ -55,10 +57,17 @@ which does not report usage; they report their own helper usage instead.
 A handler must: compose its prompt with `handlerkit.ComposePrompt`; offer only
 config tools that have a `ToolFunc` (`handlerkit.CallableTools`); run the tool loop and
 propagate tool errors; open its span tree with `handlerkit.StartHandlerRun`; return
-provider usage in a shape `handlerkit.ParseUsage` reads (cache buckets unfolded for
-Anthropic/Bedrock, cache-inclusive input for OpenAI/LangChain); and on
+provider usage in a shape `handlerkit.ParseUsage` reads (uncached `input_tokens` plus
+cache buckets, via `kitbase.HandlerUsage`; `ParseUsage` folds the cache back in once); and on
 streaming, yield `chunk` events then exactly one `done`, stopping cleanly when
-the consumer stops.
+the consumer stops, through a callback wrapped with `Run.Consumer` so a panic in
+the consumer's loop body ends the spans as an abandonment. On a failed or abandoned turn, add the usage the provider
+already reported (`Run.AddUsage(kitbase.Partial(...))`) before `Fail` or
+`Abandon`: on a `Config` call the kit run's usage is what a failed call reports
+as spent. A handler built without the kit returns `HandlerResult.Usage` with its
+error, or `Usage` on its stream's error item, instead. Wire packages register
+their provider's error classifier (`handlerkit.RegisterErrorClassifier`) so a
+failed span's `error.type` names the provider error the way TypeScript and Python do.
 
 ## NativeTool sentinel
 
@@ -78,7 +87,7 @@ Built-ins per provider (only the agent handlers wire `NativeTool`; every
 | Anthropic | `claudeagents` (`builtins.go`, `handler.go` `serverTool`, `hosttools.go`) | `ClaudeWebSearch` (`WebSearch`) → `web_search_20250305`; `ClaudeWebFetch` (`WebFetch`) → `web_fetch_20250910` server tools. `ClaudeBash`, `ClaudeRead`, `ClaudeEdit`, `ClaudeWrite`, `ClaudeGlob`, `ClaudeGrep`, `ClaudeTodoWrite`, `ClaudeNotebookEdit` → function tools under the Claude Code name and schema, executed on the host; file tools confined to `Options.WorkDir` (`os.Root`), Bash not sandboxed. `handlerkit.TrackNativeTool` fires per call. | Any other `ToolName`: the config fails with `ErrUnsupportedNativeTool` |
 | OpenAI | `openaiagents` (`runner.go` `newAgent`, `openaiwire.HostedTool`) | No exported sentinels: `&aiserver.NativeTool{ToolName: "web_search"}` (or any hosted Responses tool type, e.g. `file_search`, `code_interpreter`) becomes a hosted tool `{"type": ToolName, ...customParameters}`. `handlerkit.TrackNativeTool` fires on the matching `<type>_call` output item. | — (the type is passed through; the API rejects unknown types) |
 | Bedrock | `bedrockagents` | none | `NativeTool` is not wired |
-| LangChain | `langchainmessages` | none | `NativeTool` is not wired |
+| LangChain | `langchainmessages`, `langchainagents` (`ToLangGraph`) | none | `NativeTool` is not wired: the messages handler and the `langchainagents` agent handler drop it silently; a `ToLangGraph` node skips it with one `WARN` per tool key per process |
 
 ## Lifecycle
 
@@ -121,6 +130,7 @@ One module (`go.mod`); each package imports only what it needs.
 | `github.com/anthropics/anthropic-sdk-go` | `claudemessages`, `claudeagents`, `llms`, `internal/langchainwire` (`option` only) | Anthropic Messages API; `internal/langchainwire` sets `option.WithMaxRetries` on the built-in Anthropic model |
 | `github.com/openai/openai-go/v3` | `openaimessages`, `openaiagents`, `llms`, `internal/langchainwire` (`option` only) | OpenAI Responses API; Chat Completions in `llms`; `internal/langchainwire` sets `option.WithMaxRetries` on the built-in OpenAI model |
 | `github.com/aws/aws-sdk-go-v2` (+ `config`, `credentials`, `service/bedrockruntime`, `eventstream`), `github.com/aws/smithy-go` | `bedrockmessages`, `bedrockagents`, `llms`, `internal/langchainwire` (`service/bedrockruntime` only) | Bedrock Converse / ConverseStream; `internal/langchainwire` sets `RetryMaxAttempts` on the AWS client for the built-in Bedrock model |
+| `google.golang.org/genai` | `llms`, `internal/langchainwire` (`HTTPRetryOptions` only) | Gemini API (`generateContent` / `streamGenerateContent`) for the built-in Gemini model; `internal/langchainwire` sets retry attempts on it |
 | `golang.org/x/sys` | `skills` | `*at()` filesystem calls for skill materialization |
 | `golang.org/x/text` | `evaluations` | Unicode case folding for the tool key collision check |
 
@@ -158,7 +168,8 @@ when Go needs a named type for a field, parameter or result.
 
 One module. A core feature may be its own package next to `aiserver` (for
 example `skills`, `evaluations`) that imports `aiserver`. Experimental names live
-only in an `experimental/<feature>` package (today `experimental/shadowrequests`).
+only in an `experimental/<feature>` package (none today; `experimental/shadowrequests`
+keeps deprecated wrappers of the core shadow requests until the next major release).
 Shared code goes in `internal/`. The tier rules are in Package hierarchy above.
 
 ### Naming
@@ -179,7 +190,7 @@ which streams in the background from `Start` until `Close`; `WaitForSkills`
 takes a timeout. Calls block until done; callers add goroutines. A goroutine
 that outlives its call has an owner the caller can stop: `Close`
 (`skills.SkillWatcher`, `LaunchDarklySkillStore`) or `aiserver.Shutdown` (shadow
-requests). Streams are `iter.Seq2[T, error]` and stop cleanly when the consumer
+requests, and a `ResolvePrompt` run's background judges). Streams are `iter.Seq2[T, error]` and stop cleanly when the consumer
 breaks.
 
 ### Options
@@ -195,7 +206,7 @@ A one-of-several argument is a sealed interface (`Dataset`), not `any`.
 
 Standard `testing`, table tests, hand-written fakes (`fake_test.go`); no network
 (`httptest` for HTTP). Core packages pin their exported names in a surface test
-(`surface_test.go`; `shadow_requests_surface_test.go` for shadow requests). CI runs
+(`surface_test.go`; `shadow_requests_surface_test.go` for the deprecated shadow requests wrappers). CI runs
 `go test -race -shuffle=on ./...`, so a test of a once-per-process effect (usage
 reporting, the global tracer) must not depend on test order: reset the global
 first (`aiserver.Shutdown` clears the usage records and the SDK's tracer provider).
@@ -220,16 +231,18 @@ provider's Tier 1 packages, their `internal/*wire` helper and `llms`.
 
 ## Common pitfalls
 
-- **A `NativeTool` on a messages handler or Bedrock/LangChain is dropped
-  silently.** Only `claudeagents` and `openaiagents` wire built-ins; elsewhere
+- **A `NativeTool` on a messages handler, the `langchainagents` agent handler or Bedrock is dropped silently; on a
+  LangChain `ToLangGraph` node it is skipped with one `WARN` per tool key per
+  process.** Only `claudeagents` and `openaiagents` wire built-ins; elsewhere
   the tool is just not offered.
 - **Tool keys must match the variation's `tools` map exactly.** A handler
   under a differently-cased key is never offered to the model.
 - **Prompt, completion and tool content is on spans by default**. Set the handler's `CaptureContent: aiserver.CaptureOff`, or `aiserver.Configure` before the first call, to keep it off spans. Model, usage and status are written either way.
 - **Pass the request `ctx`.** Spans, the conversation id and cancellation follow
   it; `context.Background()` detaches the call from the caller's trace.
-- **Breaking out of a `Config(...).Stream` loop abandons the run**: no success or error is
-  tracked. Drain to the `done` event if you need the metrics.
+- **Breaking out of a `Config(...).Stream` loop cancels the run**: it is tracked as a
+  failure (`$ld:ai:generation:error`, duration and the tokens spent so far), and the spans
+  end ERROR with `error.type` `cancelled`. Drain to the `done` event for a success.
 - **One disabled node disables the whole graph** (`ErrGraphDisabled`).
 
 ## Commit and PR titles
@@ -238,5 +251,5 @@ PRs are squash-merged and the title becomes the commit, which release-please tur
 
 - Use conventional commits: `feat`, `fix`, `perf`, `revert` show in the changelog; `docs`, `chore`, `refactor`, `test`, `build`, `ci`, `style` are hidden. Add `!` for breaking changes.
 - The scope names the package or area (`graph`, `lifecycle`, `evaluations`). Never put a ticket key in the PR title, commit scope or PR body. The branch name carries it (`user/TICKET/description`).
-- `shadow-requests` routes `feat`/`fix`/`perf` to **Experimental**. It must be exactly that, lowercase, and the only scope.
+- An experimental feature's scope routes `feat`/`fix`/`perf` to **Experimental** through `changelog-sections` in `release-please-config.json`. No feature is experimental today; shadow requests (`shadow-requests`) are core, so that scope is listed under Features.
 - Wrong title after merge? Add a `BEGIN_COMMIT_OVERRIDE` / `END_COMMIT_OVERRIDE` block to the PR body before the release PR merges.
