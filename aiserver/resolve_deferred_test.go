@@ -116,6 +116,60 @@ func TestResolvedPromptDeferredShadowsNeedHandlers(t *testing.T) {
 	}
 }
 
+// A deferred shadow is checked against the Handlers passed: one that none of
+// them covers is skipped with a log, not handed to OnShadowTask.
+func TestResolvedPromptDeferredShadowWithNoCoveringHandlerIsSkipped(t *testing.T) {
+	withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
+	logs := recordLogs(t)
+	other := &shadowStub{out: "shadow"}
+	var tasks []ShadowTask
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{other.handler("OpenAI")} // the shadow is Anthropic
+	args.SkipShadows = true
+	args.OnShadowTask = func(task ShadowTask) { tasks = append(tasks, task) }
+	rp, err := ResolvePrompt(bg, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rp.Track(bg, "q", okCall("served"))
+	backgroundRunning.Wait()
+	if len(tasks) != 0 || other.count() != 0 {
+		t.Fatalf("%d tasks, the handler ran %d times; want none", len(tasks), other.count())
+	}
+	if logs.matching(slog.LevelDebug, "no handler for its provider") != 1 {
+		t.Error("want the skipped shadow logged")
+	}
+}
+
+// With judges deferred and Handlers passed, a judge none of them covers is
+// skipped with a warning, not handed to OnJudgeTask.
+func TestResolvedPromptDeferredJudgeWithNoCoveringHandlerIsSkipped(t *testing.T) {
+	withResolveFake(t, judgedVariations())
+	logs := recordLogs(t)
+	var tasks []JudgeTask
+	args := codeArgs()
+	args.Handlers = []*ProviderHandler{createHandler(ProvidesFor{"Other", ModeMessages}, func(context.Context, HandlerRequest) (HandlerResult, error) {
+		t.Error("the uncovering handler ran")
+		return HandlerResult{}, nil
+	}, nil, CaptureDefault)}
+	args.SkipJudges = true
+	args.OnJudgeTask = func(task JudgeTask) { tasks = append(tasks, task) }
+	rp, err := ResolvePrompt(bg, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rp.Track(bg, "q", okCall(anthropicResponse())); err != nil {
+		t.Fatal(err)
+	}
+	backgroundRunning.Wait()
+	if len(tasks) != 0 {
+		t.Fatalf("tasks %+v, want none", tasks)
+	}
+	if logs.matching(slog.LevelWarn, "Judge skipped: no handler covers its provider") != 1 {
+		t.Error("want the skipped judge logged")
+	}
+}
+
 // A call the application cancels after it spent tokens is a cancelled
 // failure that still sends those tokens.
 func TestResolvedPromptTrackCancelledSendsSpentTokens(t *testing.T) {
@@ -517,28 +571,25 @@ func TestShutdownFromInsideABackgroundShadowDoesNotWaitForItself(t *testing.T) {
 
 // A handler's Shutdown leaves the Shutdown callers before it releases the
 // lifecycle lock, so the next Shutdown to take the lock waits for that
-// handler's work instead of treating it as still blocked.
+// handler's work instead of treating it as still blocked. The hook reads the
+// callers at the last moment the lock is held, which is the window a queued
+// locker would see.
 func TestShutdownCallerLeavesBeforeReleasingTheLock(t *testing.T) {
 	withResolveFake(t, judgedVariations())
 	stillCaller := make(chan bool, 1)
-	proc := &lockProbe{SpanProcessor: sdktrace.NewSimpleSpanProcessor(tracetest.NewInMemoryExporter()), probe: func() {
-		// Runs inside the handler's Shutdown, under the lock: queue a
-		// locker that looks at the callers as soon as it gets the lock.
-		queued := make(chan struct{})
-		go func() {
-			close(queued)
-			lifecycleMu.Lock()
-			backgroundMu.Lock()
-			stillCaller <- len(shutdownCallers) > 0
-			backgroundMu.Unlock()
-			lifecycleMu.Unlock()
-		}()
-		<-queued
-		time.Sleep(20 * time.Millisecond) // the locker is blocked on the lock
-	}}
-	stateMu.Lock()
-	tracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(proc))
-	stateMu.Unlock()
+	beforeShutdownUnlock = func() {
+		if callingWork() == nil {
+			return // not the handler's Shutdown
+		}
+		backgroundMu.Lock()
+		n := len(shutdownCallers)
+		backgroundMu.Unlock()
+		select {
+		case stillCaller <- n > 0:
+		default:
+		}
+	}
+	t.Cleanup(func() { beforeShutdownUnlock = nil })
 	judge := createHandler(ProvidesFor{"Judge", ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
 		_ = Shutdown(ctx)
 		return HandlerResult{Output: `{"score":0.8}`}, nil
@@ -547,19 +598,13 @@ func TestShutdownCallerLeavesBeforeReleasingTheLock(t *testing.T) {
 	args.Handlers = []*ProviderHandler{judge}
 	rp, _ := ResolvePrompt(bg, args)
 	_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
-	if <-stillCaller {
-		t.Error("the next Shutdown got the lock while the handler was still listed as a Shutdown caller")
-	}
 	backgroundRunning.Wait()
-}
-
-// lockProbe runs probe when the provider shuts it down.
-type lockProbe struct {
-	sdktrace.SpanProcessor
-	probe func()
-}
-
-func (p *lockProbe) Shutdown(ctx context.Context) error {
-	p.probe()
-	return p.SpanProcessor.Shutdown(ctx)
+	select {
+	case still := <-stillCaller:
+		if still {
+			t.Error("the handler was still listed as a Shutdown caller when its Shutdown released the lock")
+		}
+	default:
+		t.Fatal("the handler's Shutdown never reached the unlock")
+	}
 }

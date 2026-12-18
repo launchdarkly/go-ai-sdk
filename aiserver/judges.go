@@ -38,8 +38,8 @@ type judgeArgs struct {
 	// shadow run (see judgeRun).
 	run bridge.RunOptions
 	// deferred builds tasks the application runs later with RunJudge and
-	// its own handlers, so a judge with no fitting handler here is still
-	// handed off.
+	// its own handlers. With no handlers passed, every judge is handed off;
+	// with some, a judge none of them covers is skipped, as when running.
 	deferred bool
 }
 
@@ -247,7 +247,10 @@ func buildJudgeTasks(ctx context.Context, a judgeArgs) ([]JudgeTask, error) {
 		}
 		mode := kitNormalizeMode(jmeta.Mode)
 		_, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, mode)
-		if !ok && !a.deferred {
+		if !ok && (!a.deferred || len(a.handlers) > 0) {
+			if len(a.handlers) > 0 {
+				sdkLogger().Warn("Judge skipped: no handler covers its provider", "judgeKey", j.Key, "provider", jcfg.Provider.Name)
+			}
 			continue
 		}
 		tasks = append(tasks, JudgeTask{

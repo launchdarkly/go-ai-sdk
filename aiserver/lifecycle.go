@@ -69,6 +69,10 @@ var (
 	client         LDClient
 	tracerProvider *sdktrace.TracerProvider
 
+	// beforeShutdownUnlock is a test seam, nil in production: Shutdown calls
+	// it with the lifecycle lock still held, just before releasing it.
+	beforeShutdownUnlock func()
+
 	// newLDClient is the seam tests replace: Go cannot intercept a module
 	// import the way JavaScript and Python test mocks do.
 	newLDClient = func(sdkKey string, cfg ld.Config, wait time.Duration) (LDClient, error) {
@@ -210,6 +214,9 @@ func Shutdown(ctx context.Context) error {
 		leave()
 		if self != nil {
 			self.cancel()
+		}
+		if beforeShutdownUnlock != nil {
+			beforeShutdownUnlock()
 		}
 		lifecycleMu.Unlock()
 	}()
