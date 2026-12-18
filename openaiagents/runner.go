@@ -248,6 +248,12 @@ func (r *runner) run(ctx context.Context, start *agent, input responses.Response
 			return res, true, nil
 		}
 		if terr != nil {
+			if resp != nil { // a failed response can report the tokens it spent
+				res.usage.Add(resp.Usage)
+				if r.span != nil {
+					r.span.AddUsage(kitbase.Partial(openaiwire.Usage(resp.Usage)))
+				}
+			}
 			return res, false, terr
 		}
 		res.usage.Add(resp.Usage)
@@ -320,7 +326,7 @@ func (r *runner) turn(ctx context.Context, params responses.ResponseNewParams, s
 		return r.onText(t)
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("openaiagents: responses.stream: %w", err)
+		return resp, false, fmt.Errorf("openaiagents: responses.stream: %w", err)
 	}
 	return resp, stopped, nil
 }

@@ -3,6 +3,7 @@ package aiserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -224,7 +225,8 @@ func TestHandlerRunSpanTree(t *testing.T) {
 		t.Errorf("failed root input tokens = %q, spans = %d", got, len(exp.GetSpans()))
 	}
 
-	// Abandonment: every open span ends UNSET with the abandoned flag.
+	// Abandonment of a directly called handler: every open span ends ERROR
+	// as a cancellation, with the abandoned flag.
 	exp.Reset()
 	r = kitStartHandlerRun(bg, opts, req, prompt{})
 	r.StartChat("m")
@@ -234,10 +236,37 @@ func TestHandlerRunSpanTree(t *testing.T) {
 		t.Fatalf("abandoned spans = %d", len(exp.GetSpans()))
 	}
 	for _, c := range exp.GetSpans() {
-		if c.Status.Code != codes.Unset || attr(c, "launchdarkly.stream.abandoned") != "true" {
+		if c.Status.Code != codes.Error || attr(c, "launchdarkly.stream.abandoned") != "true" ||
+			attr(c, "error.type") != "cancelled" || attr(c, "launchdarkly.run.cancelled") != "true" {
 			t.Errorf("abandoned: %s status=%v", c.Name, c.Status.Code)
 		}
 	}
+
+	// Abandonment in a judge: every open span ends UNSET with the abandoned
+	// flag and no cancellation label.
+	exp.Reset()
+	inJudge(func(ctx context.Context) {
+		r = kitStartHandlerRun(ctx, opts, req, prompt{})
+		r.StartChat("m")
+		r.Abandon()
+	})
+	if len(exp.GetSpans()) != 2 {
+		t.Fatalf("judge abandoned spans = %d", len(exp.GetSpans()))
+	}
+	for _, c := range exp.GetSpans() {
+		if c.Status.Code != codes.Unset || attr(c, "launchdarkly.stream.abandoned") != "true" || attr(c, "error.type") != "" {
+			t.Errorf("judge abandoned: %s status=%v", c.Name, c.Status.Code)
+		}
+	}
+}
+
+// inJudge runs fn under a judge scope, as a judge's handler runs, and ends
+// the root the scope holds once fn returns.
+func inJudge(fn func(ctx context.Context)) {
+	_ = withJudgeEvaluation(bg, "j", TrackData{}, func(ctx context.Context, _ func(float64, string)) error {
+		fn(ctx)
+		return nil
+	})
 }
 
 // The root reports a response model on failure and abandonment too: the last
@@ -274,6 +303,120 @@ func TestHandlerRunResponseModelOnFailAndAbandon(t *testing.T) {
 		end(r)
 		if got := rootModel(); got != "resp-model" {
 			t.Errorf("%s after a turn: response model = %q", name, got)
+		}
+	}
+}
+
+// A tool span that ends in error carries error.type tool_error, whether its
+// own call failed or the run failed while it was open, and OK tool spans
+// carry none. Outside a judge the failed chat span and root carry the
+// error's type, and an abandoned tool span ends ERROR cancelled. In a judge
+// the chat span and root carry none, and an abandoned tool span ends UNSET
+// with none.
+func TestHandlerRunToolErrorType(t *testing.T) {
+	exp := withSpans(t)
+	opts := kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/t", Name: "root", System: "s", RequestModel: "m"}
+	errorType := func(name string) (codes.Code, string, bool) {
+		for _, s := range exp.GetSpans() {
+			if s.Name == name {
+				for _, a := range s.Attributes {
+					if a.Key == "error.type" {
+						return s.Status.Code, a.Value.Emit(), true
+					}
+				}
+				return s.Status.Code, "", false
+			}
+		}
+		t.Fatalf("no span %q", name)
+		return 0, "", false
+	}
+	for _, tc := range []struct {
+		mode      string
+		run       func(func(context.Context))
+		failType  string // error.type on the failed chat span and root
+		abandoned codes.Code
+		abandType string
+	}{
+		{"direct", func(fn func(context.Context)) { fn(bg) }, "errorString", codes.Error, "cancelled"},
+		{"judge", inJudge, "", codes.Unset, ""},
+	} {
+		exp.Reset()
+		tc.run(func(ctx context.Context) {
+			r := kitStartHandlerRun(ctx, opts, HandlerRequest{}, prompt{})
+			r.EndTool(r.StartTool("ok", "c1"), nil)
+			r.EndTool(r.StartTool("bad", "c2"), errors.New("boom"))
+			r.StartChat("m")
+			r.StartTool("open", "c3")
+			r.Fail(errors.New("provider down"))
+		})
+		for name, want := range map[string]string{"execute_tool bad": "tool_error", "execute_tool open": "tool_error", "chat m": tc.failType, "root": tc.failType} {
+			if code, got, _ := errorType(name); code != codes.Error || got != want {
+				t.Errorf("%s %s: status=%v error.type=%q, want ERROR %q", tc.mode, name, code, got, want)
+			}
+		}
+		if _, got, has := errorType("execute_tool ok"); has {
+			t.Errorf("%s execute_tool ok: error.type=%q, want none", tc.mode, got)
+		}
+
+		// A later Fail cannot relabel an abandoned span.
+		exp.Reset()
+		tc.run(func(ctx context.Context) {
+			r := kitStartHandlerRun(ctx, opts, HandlerRequest{}, prompt{})
+			r.StartTool("open", "c4")
+			r.Abandon()
+			r.Fail(errors.New("late"))
+		})
+		if code, got, _ := errorType("execute_tool open"); code != tc.abandoned || got != tc.abandType {
+			t.Errorf("%s abandoned tool: status=%v error.type=%q, want %v %q", tc.mode, code, got, tc.abandoned, tc.abandType)
+		}
+	}
+}
+
+// A cancelled run is not a tool failure. Outside a judge a cancelled tool
+// span ends ERROR cancelled, wrapped or not, DeadlineExceeded included; in a
+// judge it ends ERROR with no error.type, and DeadlineExceeded gets
+// tool_error. Any other error gets tool_error.
+func TestHandlerRunToolCancelNoErrorType(t *testing.T) {
+	exp := withSpans(t)
+	opts := kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/t", Name: "root", System: "s", RequestModel: "m"}
+	for _, tc := range []struct {
+		mode      string
+		run       func(func(context.Context))
+		cancelled string
+		deadline  string
+	}{
+		{"direct", func(fn func(context.Context)) { fn(bg) }, "cancelled", "cancelled"},
+		{"judge", inJudge, "", "tool_error"},
+	} {
+		exp.Reset()
+		tc.run(func(ctx context.Context) {
+			r := kitStartHandlerRun(ctx, opts, HandlerRequest{}, prompt{})
+			r.EndTool(r.StartTool("wrapped", "c1"), fmt.Errorf("tool: %w", context.Canceled))
+			r.StartTool("open", "c2")
+			r.Fail(context.Canceled)
+			r.EndTool(r.StartTool("plain", "c3"), errors.New("boom"))
+			r.EndTool(r.StartTool("deadline", "c4"), fmt.Errorf("x: %w", context.DeadlineExceeded))
+		})
+		for name, want := range map[string]string{"execute_tool wrapped": tc.cancelled, "execute_tool open": tc.cancelled, "execute_tool plain": "tool_error", "execute_tool deadline": tc.deadline} {
+			found := false
+			for _, s := range exp.GetSpans() {
+				if s.Name != name {
+					continue
+				}
+				found = true
+				got := ""
+				for _, a := range s.Attributes {
+					if a.Key == "error.type" {
+						got = a.Value.Emit()
+					}
+				}
+				if s.Status.Code != codes.Error || got != want {
+					t.Errorf("%s %s: status=%v error.type=%q, want ERROR %q", tc.mode, name, s.Status.Code, got, want)
+				}
+			}
+			if !found {
+				t.Errorf("%s: no span %q", tc.mode, name)
+			}
 		}
 	}
 }
@@ -391,5 +534,45 @@ func TestHandlerRunNoRoot(t *testing.T) {
 		if s.Name != "parent" && s.Parent.SpanID() != parent.SpanContext().SpanID() {
 			t.Errorf("%s is not a child of the caller's span", s.Name)
 		}
+	}
+}
+
+// Consumer marks a panic raised by the stream consumer's callback, so
+// EndOnPanic ends the spans as Abandon does, on a run with no call scope;
+// a panic raised elsewhere in the handler is still a handler failure.
+func TestHandlerRunConsumerPanicIsAbandonment(t *testing.T) {
+	exp := withSpans(t)
+	opts := kitbase.HandlerSpanOptions{Tracer: kitbase.TracerPrefix + "/t", Name: "root", System: "s", RequestModel: "m"}
+	run := func(consumer bool) {
+		defer func() { _ = recover() }()
+		r := kitStartHandlerRun(bg, opts, HandlerRequest{}, prompt{})
+		defer r.EndOnPanic()
+		onText := r.Consumer(func(string) bool { panic("consumer bug") })
+		r.StartChat("m")
+		if consumer {
+			onText("a")
+		}
+		panic("handler bug")
+	}
+	for _, tc := range []struct {
+		consumer  bool
+		errorType string
+		abandoned bool
+	}{{true, "cancelled", true}, {false, "errorString", false}} {
+		exp.Reset()
+		run(tc.consumer)
+		if len(exp.GetSpans()) != 2 {
+			t.Fatalf("spans = %d", len(exp.GetSpans()))
+		}
+		for _, s := range exp.GetSpans() {
+			a := attrs(s)
+			if s.Status.Code != codes.Error || a["error.type"].AsString() != tc.errorType || a["launchdarkly.stream.abandoned"].AsBool() != tc.abandoned {
+				t.Errorf("consumer=%v %s = %v %q abandoned=%v, want ERROR %q abandoned=%v", tc.consumer, s.Name, s.Status.Code,
+					a["error.type"].AsString(), a["launchdarkly.stream.abandoned"].AsBool(), tc.errorType, tc.abandoned)
+			}
+		}
+	}
+	if r := (&kitHandlerRun{}).Consumer(nil); r != nil {
+		t.Error("Consumer(nil) must stay nil, so a blocking run stays blocking")
 	}
 }
