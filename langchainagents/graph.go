@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 	"github.com/launchdarkly/go-ai-sdk/internal/langchainwire"
@@ -107,11 +109,11 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 		return aiserver.GraphResponse{}, fmt.Errorf("%w: %q", ErrNoRoot, def.Key)
 	}
 	r := &graphRun{
-		g: g, variables: co.Variables, runID: uuid.NewString(),
+		g: g, variables: co.Variables,
 		userCtx: g.opts.Context, tracking: g.opts.Context.IsDefined(),
 	}
 	r.graphTD = handlerkit.GraphTrackData(def)
-	r.graphTD.RunID = r.runID
+	r.graphTD.RunID = uuid.NewString()
 
 	// Nodes run without a handler, so the run binds the process default
 	// (Configure) itself, as an invocation.
@@ -129,6 +131,7 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 	response, err := r.run(spanCtx, input, co.History)
 	r.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		r.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
@@ -150,10 +153,9 @@ func (g *LangGraph) Invoke(ctx context.Context, input string, opts ...aiserver.C
 type graphRun struct {
 	g         *LangGraph
 	variables map[string]any
-	runID     string
 	userCtx   ldcontext.Context
 	tracking  bool
-	graphTD   aiserver.TrackData
+	graphTD   aiserver.TrackData // carries the graph run id; each node entry mints its own
 
 	path  []string
 	usage kitbase.SpanUsage
@@ -277,7 +279,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			return r.fail(fmt.Errorf("%w (%d)", ErrRecursionLimit, recursionLimit))
 		}
 		r.visit(n)
-		td := handlerkit.NodeTrackData(n, r.g.def.Key, r.runID)
+		// Each entry is its own model call, so it is tracked as its own run.
+		td := handlerkit.NodeTrackData(n, r.g.def.Key, uuid.NewString())
 		start := time.Now()
 		cfg := langchainwire.ModelConfig(n.Config)
 
@@ -288,7 +291,8 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: r.variables}, aiserver.ModeAgent).System
 		// A node opens no root span: its spans nest under the graph span, and
 		// its $ld:ai:graph:node event names it.
-		span := handlerkit.StartHandlerRun(ctx, kitbase.HandlerSpanOptions{
+		scoped, spent := handlerkit.WithCallScope(ctx) // the node's spans label its failure; spent is what it cost
+		span := handlerkit.StartHandlerRun(scoped, kitbase.HandlerSpanOptions{
 			Tracer: PackageName, System: langchainwire.GenAISystem, ProviderName: langchainwire.SpanProviderName(cfg), Operation: operation,
 			RequestModel: cfg.Model.Name, NoRoot: true,
 		}, aiserver.HandlerRequest{}, promptOf(system, in))
@@ -307,6 +311,7 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			span.Fail(err)
 			if r.tracking {
 				aiserver.Track("$ld:ai:generation:error", r.userCtx, td, 1)
+				handlerkit.TrackTokens(r.userCtx, td, spent()) // tokens spent before the node failed
 			}
 			r.handoff(n, "$ld:ai:graph:handoff_failure")
 			return r.fail(err)
@@ -360,17 +365,16 @@ func (r *graphRun) agent(ctx context.Context, n *aiserver.GraphNode, cfg aiserve
 	tools, exec := r.tools(n, handlers, span)
 	return &reactAgent{
 		model: model, tools: tools, exec: exec, system: system, run: span,
-		opts: langchainwire.CallOptions(cfg.Model.Parameters), modelName: cfg.Model.Name,
+		opts: langchainwire.ModelCallOptions(cfg), modelName: cfg.Model.Name,
 	}, nil
 }
 
-// tools lists n's tool definitions — config tools that have a handler
-// (a ToolFunc, or a NativeTool answered with ""), then one
-// transfer_to_<target> tool per outgoing edge — and the executor for them.
+// tools lists n's tool definitions — config tools that have a ToolFunc, then
+// one transfer_to_<target> tool per outgoing edge — and the executor for them.
+// A NativeTool is skipped: this runner has no provider built-ins to wire.
 func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.ToolHandler, span kitbase.Run) ([]llms.Tool, toolExec) {
 	var defs []llms.Tool
 	fns := map[string]aiserver.ToolFunc{}
-	natives := map[string]*aiserver.NativeTool{}
 	keys := make([]string, 0, len(n.Config.Tools))
 	for k := range n.Config.Tools {
 		keys = append(keys, k)
@@ -381,7 +385,8 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 		case aiserver.ToolFunc:
 			fns[k] = h
 		case *aiserver.NativeTool:
-			natives[k] = h
+			warnNativeSkipped(k) // no provider built-ins here, so it is never offered
+			continue
 		default:
 			continue // a tool without a handler is not offered
 		}
@@ -414,15 +419,20 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 			chosen = target // the handoff is tracked once the target has run
 			return langchainwire.ToolResponse(tc, "Handed off to "+target+"."), handoffCommand(target), nil
 		}
-		if nt := natives[name]; nt != nil {
-			markTool(span, name, tc.ID)
-			handlerkit.TrackNativeTool(nt) // a provider built-in has no local implementation
-			return langchainwire.ToolResponse(tc, ""), nil, nil
-		}
 		m, err := langchainwire.RunTool(ctx, span, fns, tc)
 		return m, nil, err
 	}
 	return defs, exec
+}
+
+// nativeWarned holds the tool keys already warned about, once per process.
+var nativeWarned sync.Map
+
+// warnNativeSkipped logs one warning per tool key that a NativeTool was dropped.
+func warnNativeSkipped(key string) {
+	if _, seen := nativeWarned.LoadOrStore(key, struct{}{}); !seen {
+		bridge.Logger().Warn("langchainagents: skipping NativeTool: the native graph has no provider built-ins", "tool", key)
+	}
 }
 
 // markTool records a tool call that runs no local code as an execute_tool span.

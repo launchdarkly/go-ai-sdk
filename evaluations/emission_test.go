@@ -114,6 +114,32 @@ func TestGenerationEventEmission(t *testing.T) {
 	}
 }
 
+func TestGenerationEventUsageReportsCacheTokensBesideTheInclusiveInput(t *testing.T) {
+	for name, tc := range map[string]struct {
+		usage, wire map[string]any
+	}{
+		"cache tokens reported": {
+			usage: map[string]any{"input_tokens": 12.0, "output_tokens": 4.0, "cache_read_input_tokens": 900.0, "cache_creation_input_tokens": 88.0},
+			wire:  map[string]any{"inputTokens": 1000.0, "outputTokens": 4.0, "cacheReadInputTokens": 900.0, "cacheCreationInputTokens": 88.0},
+		},
+		"no cache tokens": {
+			usage: map[string]any{"input_tokens": 12.0, "output_tokens": 4.0},
+			wire:  map[string]any{"inputTokens": 12.0, "outputTokens": 4.0},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, 1)
+			mustRun(t, e.module(), baseArgs(handler("OpenAI", aiserver.ModeMessages, func(context.Context, aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
+				return aiserver.HandlerResult{Output: "ok", Usage: tc.usage}, nil
+			})))
+			evs := e.ld.events(generationEventName)
+			if len(evs) != 1 || !sameJSON(evs[0].Data["usage"], tc.wire) {
+				t.Fatalf("usage events %+v", evs)
+			}
+		})
+	}
+}
+
 func sameJSON(a, b any) bool { return toJSON(a) == toJSON(b) }
 
 func TestInlineRunOmitsDatasetIdentity(t *testing.T) {
