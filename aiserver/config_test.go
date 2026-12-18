@@ -418,7 +418,8 @@ func TestSelectHandlerNormalizesHandlerMode(t *testing.T) {
 
 // A panicking handler is Go's other error path: generation error and duration
 // are tracked, success is not, and the panic still reaches the caller. A
-// panic from the consumer's own loop body is not a handler failure.
+// panic from the consumer's own loop body is not a handler failure, but it
+// stops the consumer reading, which is a cancelled call.
 func TestHandlerPanicTracksGenerationError(t *testing.T) {
 	boom := func(context.Context, HandlerRequest) (HandlerResult, error) { panic("handler bug") }
 	streamBoom := func(context.Context, HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
@@ -457,12 +458,14 @@ func TestHandlerPanicTracksGenerationError(t *testing.T) {
 				for range a.Stream(bg, "q", userCtx) {
 				}
 			}, 1},
+		// A panic in the consumer's loop body stops it reading: the call is
+		// cancelled, so it is tracked as a failure, once.
 		"consumer": {createHandler(ProvidesFor{"P", ModeMessages}, boom, chunky, CaptureDefault),
 			func(a *AIConfig) {
 				for range a.Stream(bg, "q", userCtx) {
 					panic("consumer bug")
 				}
-			}, 0},
+			}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})

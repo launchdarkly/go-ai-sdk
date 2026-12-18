@@ -221,7 +221,11 @@ func (m *responsesModel) Turn(ctx context.Context, la agentloop.Agent, in agentl
 	} else {
 		r, stopped, err := openaiwire.StreamTurn(ctx, m.client, params, onText)
 		if err != nil {
-			return agentloop.Turn{}, false, fmt.Errorf("openaiagents: responses.stream: %w", err)
+			t := agentloop.Turn{}
+			if r != nil { // a failed response can report the tokens it spent
+				t = agentloop.Turn{Spent: true, Tokens: tokens(r.Usage), Usage: openaiwire.Usage(r.Usage)}
+			}
+			return t, false, fmt.Errorf("openaiagents: responses.stream: %w", err)
 		}
 		if stopped {
 			return agentloop.Turn{}, true, nil
@@ -231,7 +235,7 @@ func (m *responsesModel) Turn(ctx context.Context, la agentloop.Agent, in agentl
 	m.lastResponseID = resp.ID
 	t := agentloop.Turn{
 		Text:   resp.OutputText(),
-		Tokens: agentloop.Tokens{Input: resp.Usage.InputTokens, Output: resp.Usage.OutputTokens},
+		Tokens: tokens(resp.Usage),
 		Usage:  openaiwire.Usage(resp.Usage),
 		Model:  openaiwire.ResponseModel(resp, a.model),
 		Finish: openaiwire.FinishReason(resp),
@@ -244,6 +248,10 @@ func (m *responsesModel) Turn(ctx context.Context, la agentloop.Agent, in agentl
 		}
 	}
 	return t, false, nil
+}
+
+func tokens(u responses.ResponseUsage) agentloop.Tokens {
+	return agentloop.Tokens{Input: u.InputTokens, Output: u.OutputTokens, CacheRead: u.InputTokensDetails.CachedTokens}
 }
 
 // nativeCalls is the NativeTool behind each hosted-tool call in resp (for

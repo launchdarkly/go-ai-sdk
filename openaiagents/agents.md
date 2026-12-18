@@ -31,7 +31,7 @@ const PackageName, PackageVersion, SpanName
 var ErrMaxTurns, ErrToolNotOffered, ErrNoRoot, ErrNilGraph error
 type Options struct{ Client *openai.Client; APIKey string; CaptureContent aiserver.ContentCapture; MaxTurns int }
 func NewHandler(Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; ShadowTimeout; Variables; Handler Options }
 func OpenAIAgents(ctx, configKey, userInput string, userCtx ldcontext.Context, *InvokeOptions) (aiserver.ProviderResponse, error)
 func OpenAIGraph(key string, options aiserver.GraphOptions, handler Options) (*aiserver.AgentGraph, error)
 type NativeGraphOptions struct{ ToolHandlers; Context ldcontext.Context; Handler Options }
@@ -87,8 +87,10 @@ are children of the graph span (no per-node root span) and per-node
 its target's node run ends: `$ld:ai:graph:handoff_success`, or `:handoff_failure` if it failed
 (`sourceKey` / `targetKey`). `$ld:ai:graph:duration:total` on every path; success adds
 `total_tokens` (> 0) and `invocation_success`, failure `invocation_failure`. `$ld:ai:graph:*`
-events carry the graph's `TrackData` (as `aiserver.Graph`). Function tools are wrapped with
-`handlerkit.WrapToolHandlers` for `$ld:ai:tool_call`. The `launchdarkly.graph` span has `launchdarkly.graph.key`,
+events carry the graph's `TrackData` (as `aiserver.Graph`). Each node run mints its own run id
+in `agentStart` (each node is its own model call and is counted as its own run): its per-node
+events carry it, and its function tools are rewrapped with `handlerkit.WrapToolHandlers` so
+their `$ld:ai:tool_call` carries it too. The `launchdarkly.graph` span has `launchdarkly.graph.key`,
 `launchdarkly.graph.path` and usage; it is ended on every path.
 
 ## OTel setup
@@ -129,4 +131,6 @@ the connection.
   LD event from the native adapter.
 - **Streaming ignores `outputFormat`.** The streamed `done.output` is the concatenation of every
   text delta across turns, not a parsed object.
-- **Cached tokens are already in `input_tokens`.** Do not add them again.
+- **Return cached tokens as `cache_read_input_tokens` and take them out of `input_tokens`.** OpenAI's
+  input count includes them; `kitbase.HandlerUsage` does the subtraction. Returning the inclusive
+  input and the cache key together makes `handlerkit.ParseUsage` count the cache twice.

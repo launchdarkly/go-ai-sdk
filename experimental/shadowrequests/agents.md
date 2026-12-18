@@ -1,27 +1,21 @@
 # shadowrequests — contributor and agent guide
 
-Experimental feature package: its names are documented as Experimental and may change in a minor
-release. When it is promoted to core, it moves out of `experimental/`.
+Deprecated. Shadow requests are core (`aiserver/shadow.go`; see
+[aiserver/agents.md](../../aiserver/agents.md)). This package only keeps its names as thin
+wrappers over `aiserver` until the next major release, then it is deleted.
 
-## Shadow requests
+`shadow_requests.go` holds every name, each with a `// Deprecated:` paragraph. `ShadowTask`,
+`ShadowResult` and `ShadowVariables` are type aliases of the `aiserver` types. `ShadowConfig`
+returns a `ShadowAIConfig` over `aiserver.Config(args)`, with `Timeout` mapped to
+`ConfigArgs.ShadowTimeout`; with `OnTask` it sets `ConfigArgs.SkipShadows` and hands each
+`ShadowTasks` entry to `OnTask` (panics recovered and logged), then clears `ShadowTasks`.
+`RunShadow` calls `aiserver.RunShadow` and returns its result by value. No wrapper reports a usage
+ID of its own, so only the core IDs are sent. Add no behaviour here.
 
-All code is in `shadow_requests.go`; tests are `shadow_requests_test.go` (package `shadowrequests`,
-for `inSample` and the `running` wait group) and `shadow_requests_surface_test.go`.
+Tests: `shadow_requests_test.go` covers only what the wrappers add (`ShadowOptions`, `OnTask`,
+the by-value `RunShadow`, and that a wrapper call matches `aiserver.Config`), and
+`shadow_requests_surface_test.go` pins the deprecated surface. The feature's behaviour is tested in
+`aiserver` against `Config` directly: `shadow_test.go`, `shadow_config_test.go`,
+`shadow_judges_test.go` and `shadow_event_keys_test.go`.
 
-The core seam is `bridge.ConfigWithOptions(args, bridge.RunOptions{...})`, which returns an
-`*aiserver.AIConfig` whose flag evaluation calls `RunOptions.Variation` instead of
-`JSONVariation`, and whose tracked runs use `RunID`, merge `TrackData` into every event and add
-`SpanAttributes` to the handler's root span. The served call (A) uses it with a `Variation` that
-calls `JSONVariationDetail` and strips `shadowConfiguration`; each shadow (B) uses it with a fixed
-value, a deadline wrapped handler and the shadow track data. Both set `RunOptions.NoUsage`, so only
-`experimental.shadowConfig` and `experimental.runShadow` are reported.
-
-Rules that are easy to break: shadows start only after A succeeds (after `Invoke` returns, or at
-the stream's `done` event); preparing them never fails A (panics are recovered and logged); B
-never gets tools, judges or `shadowConfiguration`; the deadline wraps the handler, so a timeout is
-tracked once; nothing is added to A's events; `aiserver.Shutdown` cancels background shadows through
-`bridge.OnShutdown`. Sampling is
-`sha1("<id>.<canonical key>")[:15] / 0xFFFFFFFFFFFFFFF`, with the canonical key from
-`kitbase.ContextIdentity`.
-
-Check: `go vet ./aiserver/... && go test -race ./experimental/shadowrequests/ -run 'Shadow|Sampling'`.
+Check: `go vet ./... && go test -race ./aiserver/ ./experimental/shadowrequests/`.

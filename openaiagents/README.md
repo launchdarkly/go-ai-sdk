@@ -143,11 +143,13 @@ type Options struct {
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error)
 
 type InvokeOptions struct {
-	ToolHandlers map[string]aiserver.ToolHandler
-	Registry     *aiserver.Registry
-	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	ToolHandlers  map[string]aiserver.ToolHandler
+	Registry      *aiserver.Registry
+	SkipJudges    bool
+	SkipShadows   bool
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 func OpenAIAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 
@@ -161,6 +163,8 @@ type NativeGraphOptions struct {
 func ToOpenAIAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) (*NativeGraph, error)
 func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver.CallOption) (aiserver.GraphResponse, error)
 ```
+
+`OpenAIAgents` runs the config's sampled shadow requests in the background, each bounded by `ShadowTimeout` (zero means 30 seconds; a negative value is an error). It passes only its own handler, so a shadow on another provider or mode runs only if `Registry` has a handler for it, and is otherwise skipped with a debug log.
 
 Behavior:
 
@@ -191,5 +195,6 @@ Behavior:
   the handler cannot overwrite it. It applies to every request the client sends, including the
   turns after a tool call or handoff, which chain with `previous_response_id`, so `store: false`
   there breaks tool loops and handoffs.
-- Usage is `input_tokens` / `output_tokens` summed over every turn (OpenAI input already includes
-  cached tokens).
+- Usage is `input_tokens` (uncached), `output_tokens` and, when OpenAI reports cached tokens,
+  `cache_read_input_tokens` and `cache_creation_input_tokens` (always 0), summed over every turn.
+  `handlerkit.ParseUsage` adds the cache back, so the reported input still equals OpenAI's count.

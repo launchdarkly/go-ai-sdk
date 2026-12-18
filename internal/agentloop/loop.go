@@ -60,13 +60,18 @@ type Input struct {
 }
 
 // Tokens are a turn's token counts, summed exactly over a run.
-type Tokens struct{ Input, Output int64 }
+// Input includes the cached tokens; CacheRead is the part served from cache.
+type Tokens struct{ Input, Output, CacheRead int64 }
 
-// Raw is the handler-result usage. It omits cache keys: the input count
-// already includes them and handlerkit.ParseUsage would fold them in a
-// second time.
+func (u *Tokens) add(x Tokens) {
+	u.Input += x.Input
+	u.Output += x.Output
+	u.CacheRead += x.CacheRead
+}
+
+// Raw is the handler-result usage.
 func (u Tokens) Raw() map[string]any {
-	return map[string]any{"input_tokens": float64(u.Input), "output_tokens": float64(u.Output)}
+	return kitbase.HandlerUsage(kitbase.SpanUsage{Input: float64(u.Input), Output: float64(u.Output), CacheRead: float64(u.CacheRead)})
 }
 
 // Turn is one successful model call.
@@ -80,6 +85,9 @@ type Turn struct {
 	// Native are the built-in tools the provider ran this turn; each is
 	// tracked as a tool call.
 	Native []*aiserver.NativeTool
+	// Spent is set on the Turn returned with an error: the failed call
+	// reported usage (Tokens, Usage), which the run still counts.
+	Spent bool
 }
 
 // Model performs one model call for the active agent. A Model serves one run
@@ -151,10 +159,15 @@ func (r *Runner) Run(ctx context.Context, start Agent, turns []aiserver.Message)
 			return res, true, nil
 		}
 		if terr != nil {
+			if t.Spent { // a failed response can report the tokens it spent
+				res.Tokens.add(t.Tokens)
+				if r.Span != nil {
+					r.Span.AddUsage(kitbase.Partial(t.Usage))
+				}
+			}
 			return res, false, terr
 		}
-		res.Tokens.Input += t.Tokens.Input
-		res.Tokens.Output += t.Tokens.Output
+		res.Tokens.add(t.Tokens)
 		res.Model = t.Model
 		if r.Span != nil {
 			r.Span.EndChat(chat, res.Model, t.Usage, t.Finish)
