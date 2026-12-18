@@ -16,6 +16,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
 )
@@ -600,21 +601,21 @@ func TestStreamAbandonmentClosesTheBody(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the response body was not closed after the consumer stopped")
 	}
-	// An abandoned run is a cancelled one: every span ends, marked abandoned, with
-	// the cancelled status the handler kit gives it (not a provider error).
-	for _, s := range exp.GetSpans().Snapshots() {
-		abandoned := false
-		for _, kv := range s.Attributes() {
-			if string(kv.Key) == "launchdarkly.stream.abandoned" && kv.Value.AsBool() {
-				abandoned = true
-			}
-		}
-		if s.EndTime().IsZero() || !abandoned || s.Status().Description != "cancelled: the stream consumer stopped reading" {
-			t.Errorf("span %s: ended=%v abandoned=%v status=%v; abandonment ends every span as cancelled", s.Name(), !s.EndTime().IsZero(), abandoned, s.Status())
-		}
+	// An abandoned run is a cancelled one: every span ends, marked abandoned and
+	// ERROR cancelled with the status the handler kit gives it (not a provider
+	// error). The root and the chat span must both be there: a span that was
+	// never ended would be absent from the exporter.
+	names := slices.Sorted(maps.Keys(spansByName(exp)))
+	if !slices.Equal(names, []string{"chat m", SpanName}) {
+		t.Errorf("exported spans = %v, want the root and the chat", names)
 	}
-	if len(spansByName(exp)[SpanName]) != 1 {
-		t.Errorf("root span not ended: %v", slices.Collect(maps.Keys(spansByName(exp))))
+	for _, s := range exp.GetSpans().Snapshots() {
+		a := attrs(s)
+		if s.EndTime().IsZero() || a["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Error ||
+			s.Status().Description != "cancelled: the stream consumer stopped reading" ||
+			a["error.type"] != "cancelled" || a["launchdarkly.run.cancelled"] != "true" {
+			t.Errorf("span %s: ended=%v status=%v attrs=%v; abandonment ends every span as cancelled", s.Name(), !s.EndTime().IsZero(), s.Status(), a)
+		}
 	}
 }
 
