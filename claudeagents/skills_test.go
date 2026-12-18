@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
 	"github.com/launchdarkly/go-ai-sdk/skills"
@@ -739,6 +740,27 @@ func TestSkillToolFailedCallWritesNoResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkToolErrorSpans(t, e.spans("execute_tool Skill"), "execute_tool Skill", "execute_tool Skill")
+		})
+	}
+}
+
+// A skills write failure still opens the invoke_agent root, ends it ERROR, and
+// returns the error to the caller.
+func TestSkillsFailClosedEndsRootSpanInError(t *testing.T) {
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			e := setup(t, nil, reply(path, "must not run")) // no skill store: the write fails
+			err := run(e.skillsHandler(t, t.TempDir()), path, aiserver.HandlerRequest{Config: skillsCfg([]ref{{"a", 1}}), UserInput: "q"})
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			root := e.spans(SpanName)
+			if len(root) != 1 || root[0].Status().Code != codes.Error || root[0].EndTime().IsZero() {
+				t.Fatalf("invoke_agent spans = %d, want one ended with status Error", len(root))
+			}
+			if n := len(e.api.reqs()); n != 0 {
+				t.Errorf("%d model requests, want 0", n)
+			}
 		})
 	}
 }

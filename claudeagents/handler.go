@@ -294,10 +294,14 @@ type runResult struct {
 	abandoned  bool
 }
 
+// toolPrep builds per-run tools once the run's root span is open. cleanup
+// runs when the run ends; it is unused when err is set.
+type toolPrep func() (tools []localTool, cleanup func(), err error)
+
 // run is the agent loop shared by both paths; onText is nil when blocking.
 // graphNode is true for a ToClaudeAgents node, which opens no root span: its
 // spans nest under the graph span, and its $ld:ai:graph:node event names it.
-func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []localTool, graphNode bool, onText func(string) bool) (runResult, error) {
+func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []localTool, prep toolPrep, graphNode bool, onText func(string) bool) (runResult, error) {
 	var res runResult
 	model := req.Config.Model.Name
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
@@ -309,6 +313,16 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 	}, req, p)
 	defer r.EndOnPanic()
 	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
+
+	if prep != nil { // after the root opens, so a failure here is an ERROR invoke_agent span
+		more, cleanup, perr := prep()
+		if perr != nil {
+			r.Fail(perr)
+			return res, perr
+		}
+		defer cleanup()
+		extra = append(extra, more...)
+	}
 
 	ts, err := buildTools(req.Config, req.ToolHandlers, extra, a.workDir)
 	if err != nil {
@@ -458,8 +472,8 @@ func (a *agent) invoke(ctx context.Context, req aiserver.HandlerRequest) (aiserv
 	return a.invokeWith(ctx, req, nil)
 }
 
-func (a *agent) invokeWith(ctx context.Context, req aiserver.HandlerRequest, extra []localTool) (aiserver.HandlerResult, error) {
-	res, err := a.run(ctx, req, extra, false, nil)
+func (a *agent) invokeWith(ctx context.Context, req aiserver.HandlerRequest, prep toolPrep) (aiserver.HandlerResult, error) {
+	res, err := a.run(ctx, req, nil, prep, false, nil)
 	if err != nil {
 		return aiserver.HandlerResult{}, err
 	}
@@ -470,8 +484,8 @@ func (a *agent) stream(ctx context.Context, req aiserver.HandlerRequest) iter.Se
 	return func(yield func(aiserver.HandlerStreamEvent, error) bool) { a.streamWith(ctx, req, nil, yield) }
 }
 
-func (a *agent) streamWith(ctx context.Context, req aiserver.HandlerRequest, extra []localTool, yield func(aiserver.HandlerStreamEvent, error) bool) {
-	res, err := a.run(ctx, req, extra, false, func(t string) bool {
+func (a *agent) streamWith(ctx context.Context, req aiserver.HandlerRequest, prep toolPrep, yield func(aiserver.HandlerStreamEvent, error) bool) {
+	res, err := a.run(ctx, req, nil, prep, false, func(t string) bool {
 		return yield(aiserver.HandlerStreamEvent{Type: aiserver.EventChunk, Text: t}, nil)
 	})
 	if res.abandoned {

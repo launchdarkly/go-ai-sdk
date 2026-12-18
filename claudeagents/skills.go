@@ -60,12 +60,7 @@ func (s *skillsAgent) invoke(ctx context.Context, req aiserver.HandlerRequest) (
 	if !hasSkills(req.Config) {
 		return s.agent.invoke(ctx, req)
 	}
-	inv, err := s.materialize(req.Config)
-	if err != nil {
-		return aiserver.HandlerResult{}, err
-	}
-	defer inv.remove()
-	return s.invokeWith(ctx, req, []localTool{inv.tool()})
+	return s.invokeWith(ctx, req, s.prep(req.Config))
 }
 
 func (s *skillsAgent) stream(ctx context.Context, req aiserver.HandlerRequest) iter.Seq2[aiserver.HandlerStreamEvent, error] {
@@ -73,13 +68,18 @@ func (s *skillsAgent) stream(ctx context.Context, req aiserver.HandlerRequest) i
 		return s.agent.stream(ctx, req)
 	}
 	return func(yield func(aiserver.HandlerStreamEvent, error) bool) {
-		inv, err := s.materialize(req.Config)
+		s.streamWith(ctx, req, s.prep(req.Config), yield)
+	}
+}
+
+// prep materializes the skills inside the run, after its root span opens.
+func (s *skillsAgent) prep(cfg aiserver.AiConfig) toolPrep {
+	return func() ([]localTool, func(), error) {
+		inv, err := s.materialize(cfg)
 		if err != nil {
-			yield(aiserver.HandlerStreamEvent{}, err)
-			return
+			return nil, nil, err
 		}
-		defer inv.remove()
-		s.streamWith(ctx, req, []localTool{inv.tool()}, yield)
+		return []localTool{inv.tool()}, inv.remove, nil
 	}
 }
 
