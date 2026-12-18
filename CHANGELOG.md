@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.2.0...v1.3.0) (2026-12-18)
+
+
+### Features
+
+* **code-defined-prompts:** add aiserver.ResolvePrompt ([#122](https://github.com/launchdarkly/go-ai-sdk/issues/122)) ([74b94f3](https://github.com/launchdarkly/go-ai-sdk/commit/74b94f3e21d249875d4afd773bd5216e37713549))
+
 ## [1.2.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.1.0...v1.2.0) (2026-12-17)
 
 
