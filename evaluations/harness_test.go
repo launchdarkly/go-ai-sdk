@@ -119,6 +119,12 @@ func (f *fakeLD) Flush() {
 
 func (f *fakeLD) Close() error { return nil }
 
+func (f *fakeLD) tracksSnapshot() []trackCall {
+	f.env.mu.Lock()
+	defer f.env.mu.Unlock()
+	return slices.Clone(f.tracks)
+}
+
 func (f *fakeLD) events(name string) []trackCall {
 	f.env.mu.Lock()
 	defer f.env.mu.Unlock()

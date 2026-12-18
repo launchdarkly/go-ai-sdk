@@ -308,37 +308,21 @@ func (r *runState) execute(ctx context.Context) (*EvalRunResult, error) {
 	}, nil
 }
 
-// runPhases generates, emits, scores and emits. The final flush is
-// deferred so queued generation events survive an evaluation-phase failure.
+// runPhases takes each row through generation, its generation event, its
+// criteria and its criterion events as soon as the row finishes generating.
+// The final flush is deferred so queued events survive a failure.
 func (r *runState) runPhases(ctx context.Context, em *emitter) error {
 	defer r.flushTelemetry(ctx, em)
-	gens, err := r.generate(ctx)
-	if err != nil {
-		return err
+	slots := make(chan struct{}, r.concurrency)
+	var rows sync.WaitGroup
+	_, err := r.generate(ctx, func(g *genResult) {
+		rows.Go(func() { r.finishRow(ctx, g, em, slots) })
+	})
+	rows.Wait()
+	if err == nil && ctx.Err() != nil {
+		return fmt.Errorf("evaluations: evaluation phase: %w", ctx.Err())
 	}
-	for _, g := range gens {
-		em.track(generationEventName, g.row.index, func() (map[string]any, error) {
-			f, err := generationFields(g)
-			if err != nil {
-				return nil, err
-			}
-			return em.payload(g.row.index, nil, f)
-		})
-	}
-	if len(r.criteria) == 0 {
-		return nil
-	}
-	em.flush() // phase boundary
-	results, err := r.evaluate(ctx, gens)
-	if err != nil {
-		return err
-	}
-	for _, c := range results {
-		em.track(criterionEventName, c.rowIndex, func() (map[string]any, error) {
-			return em.payload(c.rowIndex, map[string]any{"criterionType": c.criterion.criterionType()}, criterionFields(c))
-		})
-	}
-	return nil
+	return err
 }
 
 // forEachBounded runs fn(0..n-1) on at most limit goroutines and waits for
@@ -467,7 +451,7 @@ func (r *runState) rowTools(rec *trajectory.Recorder) map[string]aiserver.ToolHa
 	return out
 }
 
-func (r *runState) generate(ctx context.Context) ([]*genResult, error) {
+func (r *runState) generate(ctx context.Context, onRow func(*genResult)) ([]*genResult, error) {
 	cfg := r.handlerConfig()
 	results := make([]*genResult, len(r.rows))
 	r.rowTraces = make([]*rowTrace, len(r.rows))
@@ -498,6 +482,9 @@ func (r *runState) generate(ctx context.Context) ([]*genResult, error) {
 			g.status, g.output, g.usage = statusComplete, res.Output, res.Usage
 		}
 		results[i] = g
+		if onRow != nil {
+			onRow(g)
+		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("evaluations: generation phase: %w", err)
@@ -598,39 +585,54 @@ func (r *runState) resolveJudges(ctx context.Context) error {
 	return nil
 }
 
-func (r *runState) evaluate(ctx context.Context, gens []*genResult) ([]*critResult, error) {
-	type pair struct {
-		g *genResult
-		c Criterion
+func (r *runState) scoreOne(g *genResult, c Criterion) *critResult {
+	rt := g.trace
+	var result *critResult
+	switch c := c.(type) {
+	case *Judge:
+		ectx, span := startEvaluate(rt, c, r.judges[c.key])
+		result = r.runJudge(ectx, g, c)
+		finishEvaluate(span, result)
+	case *Scorer:
+		ectx, span := startEvaluate(rt, c, nil)
+		result = runScorer(ectx, g, c)
+		finishEvaluate(span, result)
 	}
-	var pairs []pair
-	for _, g := range gens {
-		if g.status != statusComplete {
-			continue // a row that did not generate is never scored
+	rt.criterionDone()
+	return result
+}
+
+func (r *runState) finishRow(ctx context.Context, g *genResult, em *emitter, slots chan struct{}) {
+	em.track(generationEventName, g.row.index, func() (map[string]any, error) {
+		f, err := generationFields(g)
+		if err != nil {
+			return nil, err
 		}
-		for _, c := range r.criteria {
-			pairs = append(pairs, pair{g, c})
-		}
-	}
-	results := make([]*critResult, len(pairs))
-	err := forEachBounded(ctx, len(pairs), r.concurrency, func(i int) {
-		rt := pairs[i].g.trace
-		switch c := pairs[i].c.(type) {
-		case *Judge:
-			ectx, span := startEvaluate(rt, c, r.judges[c.key])
-			results[i] = r.runJudge(ectx, pairs[i].g, c)
-			finishEvaluate(span, results[i])
-		case *Scorer:
-			ectx, span := startEvaluate(rt, c, nil)
-			results[i] = runScorer(ectx, pairs[i].g, c)
-			finishEvaluate(span, results[i])
-		}
-		rt.criterionDone()
+		return em.payload(g.row.index, nil, f)
 	})
-	if err != nil {
-		return nil, fmt.Errorf("evaluations: evaluation phase: %w", err)
+	if g.status != statusComplete || len(r.criteria) == 0 {
+		return
 	}
-	return results, nil
+	results := make([]*critResult, len(r.criteria))
+	var scoring sync.WaitGroup
+	for i, c := range r.criteria {
+		scoring.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if ctx.Err() == nil {
+				results[i] = r.scoreOne(g, c)
+			}
+		})
+	}
+	scoring.Wait()
+	if slices.Contains(results, nil) {
+		return
+	}
+	for _, c := range results {
+		em.track(criterionEventName, c.rowIndex, func() (map[string]any, error) {
+			return em.payload(c.rowIndex, map[string]any{"criterionType": c.criterion.criterionType()}, criterionFields(c))
+		})
+	}
 }
 
 func (c *critResult) fail(cause, msg string) *critResult {

@@ -428,7 +428,7 @@ func TestJudgeResponseParsing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e, args, rec := judgeEnv(t, 1, tc.judge, nil)
 			res := mustRun(t, e.module(), args)
-			if res == nil || e.count("/summary") != 1 || e.ld.flushes != 2 {
+			if res == nil || e.count("/summary") != 1 || e.ld.flushes != 1 {
 				t.Fatal("run must complete, flush and poll")
 			}
 			if rec.n() != 1 {
@@ -578,21 +578,14 @@ func TestScorerInvocation(t *testing.T) {
 
 func TestPhaseSequencingAndIsolation(t *testing.T) {
 	e := newEnv(t, 3)
-	var inGen atomic.Int32
-	var overlap atomic.Bool
 	var genCalls sync.Map
 	h := handler("OpenAI", aiserver.ModeMessages, func(_ context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
 		if _, isJudge := req.Variables["message_history"]; isJudge {
-			if inGen.Load() != 0 {
-				overlap.Store(true)
-			}
 			e.mu.Lock()
 			e.log = append(e.log, "judge-invoke")
 			e.mu.Unlock()
 			return verdict(1, "ok")(nil, req)
 		}
-		inGen.Add(1)
-		defer inGen.Add(-1)
 		n, _ := genCalls.LoadOrStore(req.UserInput, new(atomic.Int32))
 		n.(*atomic.Int32).Add(1)
 		if req.UserInput == "q1" {
@@ -608,18 +601,21 @@ func TestPhaseSequencingAndIsolation(t *testing.T) {
 		return 1, nil
 	}, nil)}
 	mustRun(t, e.module(), args)
-	if overlap.Load() {
-		t.Fatal("a judge ran while generation was in flight")
-	}
-	log := e.logSnapshot()
-	lastGen, firstJudge := -1, slices.Index(log, "judge-invoke")
-	for i, s := range log {
-		if s == "track "+generationEventName {
-			lastGen = i
+	firstCriterion := map[any]int{}
+	generation := map[any]int{}
+	for i, call := range e.ld.tracksSnapshot() {
+		row := call.Data["rowIndex"]
+		if _, seen := firstCriterion[row]; call.Event == criterionEventName && !seen {
+			firstCriterion[row] = i
+		}
+		if call.Event == generationEventName {
+			generation[row] = i
 		}
 	}
-	if lastGen > firstJudge || slices.Index(log, "flush") > firstJudge {
-		t.Fatalf("generation events and the boundary flush must precede the first judge: %v", log)
+	for row, at := range firstCriterion {
+		if generation[row] > at {
+			t.Fatalf("row %v: criterion event tracked before its generation event", row)
+		}
 	}
 	for _, ev := range e.ld.events(criterionEventName) {
 		if ev.Data["rowIndex"] == 1.0 {
