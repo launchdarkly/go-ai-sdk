@@ -155,6 +155,9 @@ type Run interface {
 	// EndChat records one turn's usage on its chat span and accumulates it
 	// for the root.
 	EndChat(s trace.Span, responseModel string, u SpanUsage, finishReason string)
+	// FailChat ends a chat span as ERROR with the error's type (or cancelled).
+	// It never sets tool_error — that label is only for EndTool.
+	FailChat(s trace.Span, err error)
 	// StartTool opens an `execute_tool <name>` span, a sibling of the chat spans.
 	StartTool(name, callID string) trace.Span
 	// EndTool ends a tool span; a non-nil err marks it ERROR and, unless err
