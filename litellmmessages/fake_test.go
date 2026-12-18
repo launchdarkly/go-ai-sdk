@@ -33,7 +33,7 @@ type recorded struct {
 
 // fakeProxy is a LiteLLM proxy double: it replays canned answers in order
 // and records every request. An answer starting "data:" is an SSE stream;
-// "STATUS500" is a retryable server error; "HOLD" streams one text chunk and
+// "STATUS500" is a retryable server error; "STATUS400" is a client error; "HOLD" streams one text chunk and
 // keeps the connection open until the client goes away (reported on closed).
 type fakeProxy struct {
 	mu       sync.Mutex
@@ -70,6 +70,10 @@ func (p *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, `{"error":{"message":"upstream down","type":"server_error"}}`)
+	case answer == "STATUS400":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad request","type":"invalid_request_error"}}`)
 	case answer == "HOLD":
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(w, "data: %s\n\n", chunk(`{"role":"assistant","content":"first"}`, ""))
@@ -223,6 +227,25 @@ type fakeLD struct {
 	variation map[string]any
 	mu        sync.Mutex
 	helpers   []string
+	tracks    []trackCall
+}
+
+type trackCall struct {
+	Event  string
+	Metric float64
+}
+
+// events are the metric values tracked under name.
+func (f *fakeLD) events(name string) []float64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []float64
+	for _, t := range f.tracks {
+		if t.Event == name {
+			out = append(out, t.Metric)
+		}
+	}
+	return out
 }
 
 func (f *fakeLD) JSONVariation(string, ldcontext.Context, ldvalue.Value) (ldvalue.Value, error) {
@@ -237,7 +260,10 @@ func (f *fakeLD) JSONVariationDetail(key string, c ldcontext.Context, def ldvalu
 	return v, ldreason.EvaluationDetail{Value: v, Reason: ldreason.NewEvalReasonFallthrough()}, err
 }
 
-func (f *fakeLD) TrackMetric(event string, _ ldcontext.Context, _ float64, data ldvalue.Value) error {
+func (f *fakeLD) TrackMetric(event string, _ ldcontext.Context, m float64, data ldvalue.Value) error {
+	f.mu.Lock()
+	f.tracks = append(f.tracks, trackCall{event, m})
+	f.mu.Unlock()
 	if event != "$ld:ai:sdk:usage" {
 		return nil
 	}
@@ -259,4 +285,25 @@ func installClient(t *testing.T, fake *fakeLD) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = aiserver.Shutdown(bg) })
+}
+
+// withLD installs a fake LD client serving variation for every key, then puts
+// exp back as the span sink (InitWithClient installs its own provider).
+func withLD(t *testing.T, exp *tracetest.InMemoryExporter, variation map[string]any) *fakeLD {
+	t.Helper()
+	ld := &fakeLD{variation: variation}
+	installClient(t, ld)
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+	return ld
+}
+
+// toolVariation is an enabled messages variation offering the tools a and b.
+func toolVariation() map[string]any {
+	obj := map[string]any{"name": "", "type": "function", "parameters": map[string]any{"type": "object"}}
+	return map[string]any{
+		"model": map[string]any{"name": "m"}, "provider": map[string]any{"name": "X"},
+		"messages": []any{map[string]any{"role": "system", "content": "sys"}},
+		"tools":    map[string]any{"a": obj, "b": obj},
+		"_ldMeta":  map[string]any{"enabled": true, "variationKey": "v"},
+	}
 }
