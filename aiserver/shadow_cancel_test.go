@@ -113,11 +113,12 @@ func TestShadowTimeoutWaitsForUsageReportedOnCancel(t *testing.T) {
 	}
 }
 
-// A shadow that Shutdown cancels returns at once rather than waiting out the
-// timeout grace for its handler, so a client initialized right after
-// Shutdown never receives that shadow's events.
-func TestShutdownCancelledShadowTracksNothingOnTheNextClient(t *testing.T) {
-	install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
+// Shutdown cancels a running shadow and waits for it: the shadow records its
+// cancelled failure and the tokens its handler spent on the client being
+// shut down, so a client initialized right after Shutdown never receives
+// that shadow's events.
+func TestShutdownCancelledShadowRecordsItsFailureBeforeTheClientCloses(t *testing.T) {
+	first := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	p := newPair()
 	started := make(chan struct{})
 	slow := &aiserver.ProviderHandler{
@@ -140,6 +141,13 @@ func TestShutdownCancelledShadowTracksNothingOnTheNextClient(t *testing.T) {
 	}
 	ctx := context.Background()
 	_ = aiserver.Shutdown(ctx)
+	for ev, want := range map[string]float64{
+		"$ld:ai-shadow:generation:error": 1, "$ld:ai-shadow:tokens:input": 3, "$ld:ai-shadow:tokens:output": 4,
+	} {
+		if got := first.metrics(ev); len(got) != 1 || got[0].metric != want {
+			t.Errorf("%s = %v, want one event of %v before Shutdown returned", ev, got, want)
+		}
+	}
 	next := &shadowLD{value: fallthroughPayload(), reason: ldreason.NewEvalReasonFallthrough()}
 	if _, err := aiserver.InitWithClient(ctx, next, aiserver.InitOptions{}); err != nil {
 		t.Fatal(err)

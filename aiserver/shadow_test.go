@@ -81,7 +81,7 @@ func withDetailFake(t *testing.T, payload map[string]any) *detailLD {
 	d := &detailLD{fakeLD: &fakeLD{variations: map[string]any{"cfg": payload}}, reason: ldreason.NewEvalReasonFallthrough()}
 	setClientForTest(d)
 	t.Cleanup(func() {
-		shadowsRunning.Wait()
+		backgroundRunning.Wait()
 		_ = Shutdown(context.Background())
 	})
 	return d
@@ -140,7 +140,7 @@ func TestConfigRunsShadowsInTheBackground(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if resp.Response != "served" || resp.ShadowTasks != nil {
 		t.Fatalf("response %v, tasks %v", resp.Response, resp.ShadowTasks)
 	}
@@ -179,7 +179,7 @@ func TestConfigStreamRunsShadowsAtDone(t *testing.T) {
 		}
 		done = ev
 	}
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if done.Type != EventDone || done.ShadowTasks != nil || p.b.count() != 1 || len(d.shadowEvents()) == 0 {
 		t.Fatalf("done %+v, shadow calls %d", done, p.b.count())
 	}
@@ -194,7 +194,7 @@ func TestSkipShadowsReturnsTasksAndRunsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if len(resp.ShadowTasks) != 1 || p.b.count() != 0 || len(d.shadowEvents()) != 0 {
 		t.Fatalf("tasks %d, shadow calls %d", len(resp.ShadowTasks), p.b.count())
 	}
@@ -257,7 +257,7 @@ func TestSkipShadowsStreamPutsTasksOnDone(t *testing.T) {
 		}
 		done = ev
 	}
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if len(done.ShadowTasks) != 1 || done.ShadowTasks[0].Timeout != defaultShadowTimeout || p.b.count() != 0 {
 		t.Fatalf("done %+v, shadow calls %d", done, p.b.count())
 	}
@@ -290,7 +290,7 @@ func TestNoShadowRunsWhenTheServedCallFails(t *testing.T) {
 	if _, err := Config(ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", userCtx); err == nil {
 		t.Fatal("the served failure must be returned")
 	}
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if p.b.count() != 0 {
 		t.Fatalf("shadow ran %d times", p.b.count())
 	}
@@ -301,7 +301,7 @@ func TestAFailingShadowNeverAffectsTheServedCall(t *testing.T) {
 	p := newShadowPair()
 	p.b.err = errors.New("shadow failed")
 	resp, err := Config(ConfigArgs{Key: "cfg", Handlers: p.handlers()}).Invoke(context.Background(), "hello", userCtx)
-	shadowsRunning.Wait()
+	backgroundRunning.Wait()
 	if err != nil || resp.Response != "served" || len(d.events("$ld:ai-shadow:generation:error")) != 1 ||
 		len(d.events("$ld:ai:generation:error")) != 0 {
 		t.Fatalf("resp %+v, err %v", resp, err)
@@ -380,7 +380,7 @@ func TestShutdownCancelsBackgroundShadows(t *testing.T) {
 	}
 	_ = Shutdown(context.Background())
 	stopped := make(chan struct{})
-	go func() { shadowsRunning.Wait(); close(stopped) }()
+	go func() { backgroundRunning.Wait(); close(stopped) }()
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):

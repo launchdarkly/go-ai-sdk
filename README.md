@@ -15,7 +15,7 @@ Requires Go 1.26.
 
 | Package | Tier | What it does |
 |---|---|---|
-| [`aiserver`](aiserver) | 0 | Core client: `Config`, `Graph`, `ResolveGraph`, `InspectConfig`, registry, lifecycle, judges, telemetry |
+| [`aiserver`](aiserver) | 0 | Core client: `Config`, `Graph`, `ResolveGraph`, `ResolvePrompt`, `InspectConfig`, registry, lifecycle, judges, shadow requests, telemetry |
 | [`experimental/shadowrequests`](experimental/shadowrequests) | 0 | Deprecated: wrappers over the core shadow requests in `aiserver` |
 | [`skills`](skills) | 1 | Agent Skills: skill references on AI Configs, verified content, materialization to disk, delivery store, watcher |
 | [`evaluations`](evaluations) | 1 | Evaluations from Code: run a dataset through a handler, score it with judges and scorers, gate CI on the verdict |
@@ -100,6 +100,21 @@ registry := aiserver.NewRegistry(aiserver.RegistryEntries{
 })
 resp, err = aiserver.Config(aiserver.ConfigArgs{Key: "summariser", Registry: registry}).Invoke(ctx, "Hi", user)
 out, err = aiserver.Graph("travel-agent-flow", aiserver.GraphOptions{Registry: registry}).Invoke(ctx, "Plan a week in Lisbon", user)
+```
+
+A prompt you keep in code gets the same runtime control through
+`aiserver.ResolvePrompt`: the code's prompt is the default, LaunchDarkly
+decides per request, and you make the provider call yourself inside
+`Track` ([details](aiserver/README.md#code-defined-prompts)).
+
+```go
+rp, err := aiserver.ResolvePrompt(ctx, aiserver.ResolvePromptArgs{
+	Key: "summariser", Context: user, LinkedVariation: "code",
+	Prompt: aiserver.Prompt{Text: summariserPrompt}, Model: "gpt-4o", Provider: "OpenAI",
+})
+resp, err := rp.Track(ctx, question, func(ctx context.Context) (any, error) {
+	return callOpenAI(ctx, rp.Model, rp.Prompt.Text, rp.Parameters, question)
+})
 ```
 
 `ResolveGraph` takes the same `GraphOptions.Registry`. Handlers and tools passed

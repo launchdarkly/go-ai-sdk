@@ -130,7 +130,15 @@ type VariationMeta struct {
 	// TrackData when present.
 	ModelKey     string `json:"modelKey,omitempty"`
 	ModelVersion *int   `json:"modelVersion,omitempty"`
+	// ManagedInCode says whether a repository owns the variation (it is
+	// synced from code). Only an explicit false makes it LaunchDarkly-owned;
+	// nil (the field missing, or not a JSON boolean) and true are code-owned.
+	ManagedInCode *bool `json:"managedInCode,omitempty"`
 }
+
+// codeOwned reports whether the variation is owned by code: ManagedInCode is
+// nil or true.
+func (m VariationMeta) codeOwned() bool { return m.ManagedInCode == nil || *m.ManagedInCode }
 
 type InputDetails struct {
 	Uncached      float64 `json:"uncached"`

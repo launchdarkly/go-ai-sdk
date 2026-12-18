@@ -803,6 +803,7 @@ func TestTemplateVariablesCannotSetSpanAttributes(t *testing.T) {
 	}
 }
 
+// Shutdown cancels a running shadow and waits for it to record its failure.
 func TestShutdownCancelsRunningShadows(t *testing.T) {
 	f := install(t, fallthroughPayload(), ldreason.NewEvalReasonFallthrough())
 	started := make(chan struct{})
@@ -830,9 +831,15 @@ func TestShutdownCancelsRunningShadows(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shutdown did not cancel the running shadow")
 	}
-	bridge.WaitShadows()
-	if ev := f.events(true); len(ev) != 0 {
-		t.Fatalf("a cancelled shadow recorded %v", ev)
+	// Shutdown waited for the shadow, so its cancelled failure is recorded
+	// once, on the client Shutdown closed.
+	var names []string
+	for _, e := range f.events(true) {
+		names = append(names, e.event)
+	}
+	slices.Sort(names)
+	if want := []string{"$ld:ai-shadow:duration:total", "$ld:ai-shadow:generation:error"}; !slices.Equal(names, want) {
+		t.Fatalf("a cancelled shadow recorded %v, want %v", names, want)
 	}
 }
 

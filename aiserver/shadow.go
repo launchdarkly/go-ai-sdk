@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -186,6 +187,10 @@ type servedRun struct {
 	variation string // the served variation's key
 	handlers  []*ProviderHandler
 	timeout   time.Duration
+	// deferred selects tasks the application runs later with RunShadow and
+	// its own handlers. A shadow is still checked against the handlers passed
+	// here, if any, and skipped when none of them covers its provider.
+	deferred bool
 }
 
 // shadowTasks selects the sampled shadows of a successful served call.
@@ -208,43 +213,180 @@ func startShadows(ctx context.Context, tasks []ShadowTask, handlers []*ProviderH
 }
 
 var (
-	// shadowsRunning counts background shadows, so tests can wait for them.
-	shadowsRunning sync.WaitGroup
-	shadowCancelMu sync.Mutex
-	shadowCancels  = map[*context.CancelFunc]struct{}{}
+	// backgroundRunning counts background work (shadows, and a code-defined
+	// run's judges), so tests can wait for it.
+	backgroundRunning sync.WaitGroup
+	backgroundMu      sync.Mutex
+	// backgroundWork is the background work still running.
+	backgroundWork = map[*bgWork]struct{}{}
+	// backgroundGoroutines maps the goroutines running background work (its
+	// own goroutine, and a shadow handler's) to that work, so Shutdown
+	// called from inside it does not wait for itself.
+	backgroundGoroutines = map[uint64]*bgWork{}
+	// shutdownCallers is the background work now inside Shutdown, and
+	// callersChanged is closed and replaced each time one enters.
+	shutdownCallers = map[*bgWork]struct{}{}
+	callersChanged  = make(chan struct{})
 )
 
+// bgWork is one piece of background work: a shadow, or a code-defined run's
+// judges and shadows.
+type bgWork struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type bgWorkKey struct{}
+
 func init() {
-	bridge.WaitShadows = shadowsRunning.Wait
-	bridge.OnShutdown(cancelShadows)
+	bridge.WaitShadows = backgroundRunning.Wait
+	bridge.OnShutdown(cancelBackground) // anything started while Shutdown waited
 }
 
-// cancelShadows cancels every running background shadow. Shutdown runs it.
-func cancelShadows(context.Context) {
-	shadowCancelMu.Lock()
-	defer shadowCancelMu.Unlock()
-	for cancel := range shadowCancels {
-		(*cancel)()
+// backgroundShutdownWait caps how long Shutdown waits for cancelled
+// background work, so a handler that ignores cancellation cannot block
+// Shutdown. A variable so tests can shorten it.
+var backgroundShutdownWait = 5 * time.Second
+
+// stopBackground cancels all running background work and waits for it to
+// finish, up to ctx's deadline or backgroundShutdownWait, so each piece
+// records its cancelled failure and spent tokens while the client is still
+// set. Work started while it waits is cancelled and waited for too.
+//
+// It does not cancel or wait for self, the caller's own work (Shutdown
+// cancels that last), and it cancels but does not wait for work that is
+// itself inside Shutdown, which is waiting in turn. Shutdown runs it before
+// it clears and flushes the client.
+func stopBackground(ctx context.Context, self *bgWork) {
+	limit := time.NewTimer(backgroundShutdownWait)
+	defer limit.Stop()
+	for {
+		var pending []*bgWork
+		backgroundMu.Lock()
+		for w := range backgroundWork {
+			if w == self {
+				continue
+			}
+			w.cancel()
+			if _, inShutdown := shutdownCallers[w]; !inShutdown {
+				pending = append(pending, w)
+			}
+		}
+		changed := callersChanged
+		backgroundMu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for i := 0; i < len(pending); {
+			select {
+			case <-pending[i].done:
+				i++
+			case <-changed:
+				// Another piece of work entered Shutdown: stop waiting for it.
+				i = len(pending) + 1
+			case <-ctx.Done():
+				sdkLogger().Warn("Shutdown stopped waiting for background AI work: its context ended", "error", ctx.Err())
+				return
+			case <-limit.C:
+				sdkLogger().Warn("Shutdown stopped waiting for background AI work: it did not stop in time", "wait", backgroundShutdownWait)
+				return
+			}
+		}
 	}
-	clear(shadowCancels)
 }
 
-// startShadow detaches the shadow from the caller's cancellation, so it
-// outlives the request; it keeps the context's values and trace. Shutdown
-// cancels it.
+// enterShutdown records w as calling Shutdown until the returned func is
+// called; other Shutdown calls do not wait for it meanwhile, since it is
+// waiting for them.
+func enterShutdown(w *bgWork) func() {
+	backgroundMu.Lock()
+	shutdownCallers[w] = struct{}{}
+	close(callersChanged)
+	callersChanged = make(chan struct{})
+	backgroundMu.Unlock()
+	return func() {
+		backgroundMu.Lock()
+		delete(shutdownCallers, w)
+		backgroundMu.Unlock()
+	}
+}
+
+// callingWork is the background work running on the calling goroutine, or
+// nil.
+func callingWork() *bgWork {
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	return backgroundGoroutines[goroutineID()]
+}
+
+// cancelBackground cancels all running background work but the work inside
+// Shutdown, which its own Shutdown call cancels last.
+func cancelBackground(context.Context) {
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	for w := range backgroundWork {
+		if _, inShutdown := shutdownCallers[w]; !inShutdown {
+			w.cancel()
+		}
+	}
+}
+
+// onBackgroundGoroutine records the calling goroutine as running w, until
+// the returned func is called.
+func onBackgroundGoroutine(w *bgWork) func() {
+	id := goroutineID()
+	backgroundMu.Lock()
+	backgroundGoroutines[id] = w
+	backgroundMu.Unlock()
+	return func() {
+		backgroundMu.Lock()
+		delete(backgroundGoroutines, id)
+		backgroundMu.Unlock()
+	}
+}
+
+// goroutineID is the calling goroutine's id, read from its stack header
+// ("goroutine 18 [running]:"); 0 if it cannot be read. Only Shutdown's
+// self-wait check uses it.
+func goroutineID() uint64 {
+	var buf [64]byte
+	b := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		id, _ := strconv.ParseUint(string(b[:i]), 10, 64)
+		return id
+	}
+	return 0
+}
+
+// startShadow runs one shadow in the background.
 func startShadow(ctx context.Context, task ShadowTask, handlers []*ProviderHandler) {
+	goBackground(ctx, func(ctx context.Context) { runShadow(ctx, task, handlers) })
+}
+
+// goBackground runs fn on its own goroutine, detached from the caller's
+// cancellation so it outlives the request; ctx keeps its values and trace.
+// Shutdown cancels it. A panic in fn is recovered and logged.
+func goBackground(ctx context.Context, fn func(context.Context)) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	shadowCancelMu.Lock()
-	shadowCancels[&cancel] = struct{}{}
-	shadowCancelMu.Unlock()
-	shadowsRunning.Go(func() {
+	w := &bgWork{cancel: cancel, done: make(chan struct{})}
+	ctx = context.WithValue(ctx, bgWorkKey{}, w)
+	backgroundMu.Lock()
+	backgroundWork[w] = struct{}{}
+	backgroundMu.Unlock()
+	backgroundRunning.Go(func() {
+		leave := onBackgroundGoroutine(w)
 		defer func() {
-			shadowCancelMu.Lock()
-			delete(shadowCancels, &cancel)
-			shadowCancelMu.Unlock()
+			if r := recover(); r != nil {
+				sdkLogger().Error("background AI work panicked", "panic", r)
+			}
+			leave()
+			backgroundMu.Lock()
+			delete(backgroundWork, w)
+			backgroundMu.Unlock()
 			cancel()
+			close(w.done)
 		}()
-		runShadow(ctx, task, handlers)
+		fn(ctx)
 	})
 }
 
@@ -299,11 +441,16 @@ func shadowVariation(raw any) (AiConfig, VariationMeta, bool) {
 	if metaRaw["enabled"] != true {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	// managedInCode is read leniently, as parseMeta reads it: a non-boolean
+	// value is dropped rather than failing the shadow.
+	ownership := parseManagedInCode(metaRaw)
+	delete(metaRaw, "managedInCode")
 	var meta VariationMeta
 	b, _ := json.Marshal(metaRaw)
 	if json.Unmarshal(b, &meta) != nil {
 		return AiConfig{}, VariationMeta{}, false
 	}
+	meta.ManagedInCode = ownership
 	for _, k := range []string{"_ldMeta", "tools", "shadowConfiguration"} {
 		delete(value, k)
 	}
@@ -340,7 +487,7 @@ func selectShadowTasks(ctx context.Context, configKey string, e *shadowEval, s s
 		if !ok {
 			continue
 		}
-		if shadowHandler(cfg, meta, s.handlers) == nil {
+		if (!s.deferred || len(s.handlers) > 0) && shadowHandler(cfg, meta, s.handlers) == nil {
 			sdkLogger().Debug("Skipping shadow request: no handler for its provider", "shadowRequestId", entry.id)
 			continue
 		}
@@ -467,9 +614,9 @@ func shadowValue(cfg AiConfig, meta VariationMeta) ldvalue.Value {
 // withDeadline makes the handler fail with errShadowTimeout once timeout
 // passes, so the normal tracking path records the timeout once. A late
 // result's output is discarded, but its usage is kept as a failed call's
-// is. At the timeout it waits up to shadowCancelGrace for the handler to
-// return, so the tokens it spent are tracked. A shadow cancelled by Shutdown
-// returns at once and records nothing.
+// is. At the timeout, or when its ctx is cancelled (Shutdown cancels a
+// background shadow), it waits up to shadowCancelGrace for the handler to
+// return, so the tokens it spent are tracked beside the failure.
 func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 	invoke := func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
 		ctx, cancel := context.WithTimeoutCause(ctx, timeout, errShadowTimeout)
@@ -480,6 +627,9 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 		}
 		done := make(chan outcome, 1)
 		go func() {
+			if w, ok := ctx.Value(bgWorkKey{}).(*bgWork); ok {
+				defer onBackgroundGoroutine(w)() // the handler is part of that work
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					done <- outcome{err: fmt.Errorf("handler panicked: %v", r)}
@@ -496,9 +646,6 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 			return o.res, o.err
 		case <-ctx.Done():
 			cause := context.Cause(ctx)
-			if !errors.Is(cause, errShadowTimeout) {
-				return HandlerResult{}, cause
-			}
 			grace := time.NewTimer(shadowCancelGrace)
 			defer grace.Stop()
 			select {

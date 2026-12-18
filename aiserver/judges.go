@@ -37,6 +37,10 @@ type judgeArgs struct {
 	// run is the run options of each judge's own call: zero, except on a
 	// shadow run (see judgeRun).
 	run bridge.RunOptions
+	// deferred builds tasks the application runs later with RunJudge and
+	// its own handlers. With no handlers passed, every judge is handed off;
+	// with some, a judge none of them covers is skipped, as when running.
+	deferred bool
 }
 
 func collapseMessages(cfg AiConfig) AiConfig {
@@ -252,7 +256,10 @@ func buildJudgeTasks(ctx context.Context, a judgeArgs) ([]JudgeTask, error) {
 		}
 		mode := kitNormalizeMode(jmeta.Mode)
 		_, collapse, ok := pickJudgeHandler(a.handler, a.handlers, jcfg.Provider.Name, mode)
-		if !ok {
+		if !ok && (!a.deferred || len(a.handlers) > 0) {
+			if len(a.handlers) > 0 {
+				sdkLogger().Warn("Judge skipped: no handler covers its provider", "judgeKey", j.Key, "provider", jcfg.Provider.Name)
+			}
 			continue
 		}
 		tasks = append(tasks, JudgeTask{
@@ -298,7 +305,10 @@ func RunJudge(ctx context.Context, task JudgeTask, handlers []*ProviderHandler) 
 		return nil, nil
 	}
 	cfg := withoutOutputFormat(task.JudgeConfig) // a task from an older SDK may still carry it
-	if task.CollapseMessages {
+	// A messages judge on an agent handler gets its messages collapsed. The
+	// handler picked here decides, not task.CollapseMessages: the task may
+	// have been built with other handlers, or none.
+	if task.JudgeMode == ModeMessages && handlerMode(h) == ModeAgent {
 		cfg = collapseMessages(cfg)
 	}
 	vars := map[string]any{}
