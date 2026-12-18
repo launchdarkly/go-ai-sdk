@@ -18,6 +18,7 @@ import (
 	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/chatwire"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 // This file is the Go stand-in for the Agents SDK's Agent on its Chat
@@ -266,12 +267,12 @@ func (m *chatModel) Turn(ctx context.Context, la agentloop.Agent, in agentloop.I
 			return agentloop.Turn{}, false, fmt.Errorf("litellmagents: chat.completions.create: %w", err)
 		}
 		if t, err = chatwire.TurnOf(resp); err != nil {
-			return agentloop.Turn{}, false, fmt.Errorf("litellmagents: %w", err)
+			return failedTurn(t), false, fmt.Errorf("litellmagents: %w", err)
 		}
 	} else {
 		st, stopped, err := chatwire.StreamTurn(ctx, m.client, params, onText)
 		if err != nil {
-			return agentloop.Turn{}, false, fmt.Errorf("litellmagents: chat.completions.stream: %w", err)
+			return failedTurn(st), false, fmt.Errorf("litellmagents: chat.completions.stream: %w", err)
 		}
 		if stopped {
 			return agentloop.Turn{}, true, nil
@@ -281,7 +282,7 @@ func (m *chatModel) Turn(ctx context.Context, la agentloop.Agent, in agentloop.I
 	m.conversation = append(m.conversation, chatwire.AssistantMessage(t))
 	out := agentloop.Turn{
 		Text:   t.Text,
-		Tokens: agentloop.Tokens{Input: int64(t.Usage.Input), Output: int64(t.Usage.Output)},
+		Tokens: tokens(t.Usage),
 		Usage:  t.Usage,
 		Model:  cmp.Or(t.Model, a.model),
 		Finish: t.Finish,
@@ -290,4 +291,14 @@ func (m *chatModel) Turn(ctx context.Context, la agentloop.Agent, in agentloop.I
 		out.Calls = append(out.Calls, agentloop.ToolCall{ID: c.ID, Name: c.Name, Arguments: c.Arguments})
 	}
 	return out, false, nil
+}
+
+func tokens(u kitbase.SpanUsage) agentloop.Tokens {
+	return agentloop.Tokens{Input: int64(u.Input), Output: int64(u.Output), CacheRead: int64(u.CacheRead)}
+}
+
+// failedTurn carries what a failed call reported (a response with no choice
+// still has usage) so the run counts the tokens it spent.
+func failedTurn(t chatwire.Turn) agentloop.Turn {
+	return agentloop.Turn{Spent: !t.Usage.Unreported, Tokens: tokens(t.Usage), Usage: t.Usage}
 }

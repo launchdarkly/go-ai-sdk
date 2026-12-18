@@ -145,10 +145,13 @@ type Turn struct {
 }
 
 // TurnOf reads a blocking response. A response with no choice returns
-// ErrNoChoices.
+// ErrNoChoices, with the usage it reported in the Turn.
 func TurnOf(resp *openai.ChatCompletion) (Turn, error) {
-	if resp == nil || len(resp.Choices) == 0 {
+	if resp == nil {
 		return Turn{}, ErrNoChoices
+	}
+	if len(resp.Choices) == 0 {
+		return Turn{Usage: Usage(resp.Usage)}, ErrNoChoices
 	}
 	c := resp.Choices[0]
 	t := Turn{Text: c.Message.Content, Usage: Usage(resp.Usage), Model: resp.Model, Finish: c.FinishReason}
@@ -223,7 +226,7 @@ func StreamTurn(ctx context.Context, client *openai.Client, params openai.ChatCo
 		return Turn{}, false, err
 	}
 	if turn, err = TurnOf(&acc.ChatCompletion); err != nil {
-		return Turn{}, false, err
+		return Turn{Usage: Usage(usage)}, false, err // a stream with no choice can still report the tokens it spent
 	}
 	turn.Usage = Usage(usage)
 	return turn, false, nil
