@@ -8,6 +8,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
@@ -37,6 +38,40 @@ type RunOptions struct {
 	ExistingClient bool                 // true: use the initialized client and never start one
 	NoFlagEvent    bool                 // true: no feature_flag event on the handler's root span
 	NoUsage        bool                 // true: no $ld:ai:sdk:usage for the call (SDK packages report their own)
+	// WrapHandler, when set, wraps the handler that runs the config, in both
+	// Invoke and Stream. It must be
+	// func(*aiserver.ProviderHandler) *aiserver.ProviderHandler; any other
+	// non-nil value panics at run time. The config's judges get the
+	// unwrapped handlers.
+	WrapHandler any
+	// LogJudgeErrors true: a judge that fails or panics is logged and
+	// skipped, and the run still succeeds with the other judges' results. A
+	// panic is still tracked as the judge's failed generation.
+	LogJudgeErrors bool
+	// ShadowEvents true: every event the run sends, its judges' calls and
+	// scores included, goes on the key ShadowEventKey maps it to, and each
+	// judge call's own events also carry TrackData.
+	ShadowEvents bool
+}
+
+// WaitShadows blocks until all background work (shadow requests, and a
+// code-defined run's judges) has finished.
+// Set by the core package at init; tests use it.
+var WaitShadows func()
+
+// ShadowEventPrefix is the namespace of every event a shadow run sends. It
+// is outside $ld:ai: so that nothing matching on $ld:ai: counts shadow
+// traffic.
+const ShadowEventPrefix = "$ld:ai-shadow:"
+
+// ShadowEventKey maps an event key to its shadow key: $ld:ai:<rest> becomes
+// $ld:ai-shadow:<rest>, a key already under $ld:ai-shadow: is unchanged, and
+// any other key (a custom judge metric) is prefixed with $ld:ai-shadow:.
+func ShadowEventKey(key string) string {
+	if strings.HasPrefix(key, ShadowEventPrefix) {
+		return key
+	}
+	return ShadowEventPrefix + strings.TrimPrefix(key, "$ld:ai:")
 }
 
 // ConversationID returns the conversation id bound on ctx, or "". Set by the
@@ -150,3 +185,15 @@ var GraphUserContext any
 
 // TrackNativeTool is func(*aiserver.NativeTool).
 var TrackNativeTool any
+
+// RegisterErrorClassifier is func(name string, fn func(error) (errorType string, statusCode int, ok bool)).
+var RegisterErrorClassifier any
+
+// WithCallScope is func(context.Context) (context.Context, func() aiserver.TokenUsage).
+var WithCallScope any
+
+// TrackTokens is func(ldcontext.Context, aiserver.TrackData, aiserver.TokenUsage).
+var TrackTokens any
+
+// FailureAttributes is func(context.Context, error) []attribute.KeyValue.
+var FailureAttributes any

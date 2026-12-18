@@ -7,7 +7,7 @@ by provider and mode. Its exported names are pinned in `surface_test.go`.
 | File | Responsibility |
 | --- | --- |
 | `module.go` | `InitEvaluationsOptions`, `EvaluationsModule`, `InitEvaluations` (project key, token, SDK key, in that order; reports `client.initEvaluations` before any check), client resolution, `Run`. |
-| `api.go` | Management API client: host resolved at init (never `LD_BASE_URI`), headers, retry policy (429 always; 5xx/transport only for GET/HEAD and idempotent POSTs; reconcile PATCH is not idempotent), `Retry-After`, injectable sleep/jitter. `APIError`. |
+| `api.go` | Management API client: host resolved at init (never `LD_BASE_URI`), headers, retry policy (429 always; 5xx/transport only for GET/HEAD and idempotent writes: the row-upload and cancel POSTs and the reconcile PATCH), `Retry-After`, injectable sleep/jitter. `APIError`. |
 | `types.go` | Public types, sentinel errors, criterion constructors (`NewJudge`, `NewScorer`) and wire shapes. |
 | `tools.go` | `ToolsClient` (`EvaluationsModule.Tools`): `Get` validates the key and implementation, reads `ai-tools/<key>` and returns a library `EvalTool` with its pinned version and project. The only tool request. |
 | `validate.go` | Every pre-I/O check: pool, generation mode/coverage/prompt, tools (key, implementation, inline schema or library project, case-folded collisions, in list order), inline rows (strict JSON), criteria. Shared `selectHandler`. |
@@ -21,7 +21,7 @@ Seams (package vars, replaced by tests): `getClient`, `initClient`,
 `resolveJudgeConfig` (flag delivery via `internal/bridge.ExtractVariationRaw`),
 `defaultPollInterval`, `defaultPollTimeout`, `verdictWaitTimeout`; `EvaluationsModule.flushBound`; `apiClient.sleep/random/now`.
 
-Rules that are easy to break: `Run` issues no tool request (library tools come pinned from `Tools().Get`); only `Get` can make a library `EvalTool`, and `Run` rejects one whose `Key`, `Schema` or `Description` no longer match what `Get` pinned; judges never get tools; the judge config is passed unrendered;
+Rules that are easy to break: `Run` issues no tool request (library tools come pinned from `Tools().Get`); only `Get` can make a library `EvalTool`, and `Run` rejects one whose `Key`, `Schema` or `Description` no longer match what `Get` pinned; judges never get tools; a judge config's own `outputFormat` is dropped (the verdict is always `{score, reasoning}`) with one warning per judge per run; the judge config is passed unrendered; an `invalid_score` message names the value as JSON (`null`, `"high"`, `NaN`, `Infinity`), never a Go repr; `PollIntervalExact` / `PollTimeoutExact` win over the plain poll fields, and only they can say zero; a negative plain poll field is still an error when its Exact field is set;
 `message_history` comes only from `internal/judging.BuildMessageHistory`; a row that failed
 generation gets no criterion event; the final flush is deferred; an inline run omits
 `datasetId`/`datasetKey` everywhere; the default thresholds, event names and hosts stay unexported.
@@ -36,7 +36,7 @@ Check: `gofmt -l evaluations && go vet ./evaluations/ && go test -race ./evaluat
 type EvaluationsModule           // methods: Run(ctx, RunOptions) (*EvalRunResult, error), SDKKey() string, Tools() *ToolsClient
 type ToolsClient                 // method: Get(ctx, key string, impl aiserver.ToolHandler) (EvalTool, error)
 type EvalTool                    // methods: Source() ToolSource, Version() int, ProjectKey() string
-type InitEvaluationsOptions RunOptions GenerationConfig GenerationMode GenerationOverrides AIConfigRef ToolSource
+type InitEvaluationsOptions RunOptions GenerationConfig GenerationMode GenerationOverrides GitHubOptions AIConfigRef ToolSource
 type DatasetRow Dataset DatasetKey InlineRows Criterion Judge JudgeOptions Scorer ScorerOptions
 type ScorerFunc SuccessDirection EvalRunResult RunSummary CriterionSummary EvalVerdict APIError
 const GenerationModeCompletion GenerationModeAgent ToolSourceInline ToolSourceLibrary HigherIsBetter LowerIsBetter EvalVerdictPass EvalVerdictFail

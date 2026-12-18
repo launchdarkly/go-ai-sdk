@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 
@@ -28,7 +29,7 @@ const (
 	// $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/langchainagents"
 	// PackageVersion is this package's release version.
-	PackageVersion = "1.0.0" // x-release-please-version
+	PackageVersion = "1.2.0" // x-release-please-version
 	// SpanName is the handler's root span. There is no separate
 	// streaming span name, so streaming uses the same name.
 	SpanName = "invoke_agent"
@@ -72,7 +73,7 @@ type Options struct {
 	Model llms.Model
 	// ModelFactory is called per request when Model is nil. When both are nil
 	// the handler builds a built-in llms model from config.provider.name:
-	// "anthropic", "bedrock", or OpenAI for anything else.
+	// "anthropic", "bedrock", "gemini", or OpenAI for anything else.
 	ModelFactory ModelFactory
 	// CaptureContent gates prompt, completion, tool and judge-explanation
 	// content on spans. CaptureDefault follows aiserver.Configure, else on.
@@ -112,6 +113,12 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to Config.
 	Variables map[string]any
 	// Handler configures the handler the wrapper builds.
@@ -120,6 +127,12 @@ type InvokeOptions struct {
 
 // LangChainAgents invokes configKey through a fresh LangChain agent handler
 // (langchainAgents). opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout. It passes only its
+// own handler, which serves every provider in agent mode, so a shadow whose
+// variation is in messages mode runs only if opts.Registry has a handler for
+// it, and is otherwise skipped with a debug log.
 func LangChainAgents(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("langchain-agents.langchainAgents", PackageName, PackageVersion)
 	if opts == nil {
@@ -132,6 +145,7 @@ func LangChainAgents(ctx context.Context, configKey, userInput string, userCtx l
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
@@ -144,7 +158,7 @@ type runResult struct {
 }
 
 func (r runResult) rawUsage() map[string]any {
-	return map[string]any{"input_tokens": r.usage.Input, "output_tokens": r.usage.Output}
+	return kitbase.HandlerUsage(r.usage)
 }
 
 // run builds the ReAct agent for req and runs it; onText is nil when
@@ -164,6 +178,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		RequestModel: cfg.Model.Name,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	var res runResult
 	model, err := langchainwire.ResolveModel(r.Context(), h.opts.Model, h.opts.ModelFactory, cfg, nil, nil)
@@ -173,7 +188,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	}
 	tools, fns := langchainwire.BuildTools(cfg, req.ToolHandlers)
 	a := &reactAgent{
-		model: model, tools: tools, system: p.System, opts: langchainwire.CallOptions(cfg.Model.Parameters),
+		model: model, tools: tools, system: p.System, opts: langchainwire.ModelCallOptions(cfg),
 		modelName: cfg.Model.Name, run: r, onText: onText,
 		exec: func(ctx context.Context, tc llms.ToolCall) (llms.MessageContent, *stategraph.Command, error) {
 			m, err := langchainwire.RunTool(ctx, r, fns, tc)

@@ -320,7 +320,8 @@ func TestStreamAbandoned(t *testing.T) {
 		break
 	}
 	root := e.spans("invoke_agent")
-	if len(root) != 1 || root[0].Status().Code != codes.Unset || attrs(root[0])["launchdarkly.stream.abandoned"] != "true" {
+	if len(root) != 1 || root[0].Status().Code != codes.Error || attrs(root[0])["launchdarkly.stream.abandoned"] != "true" ||
+		attrs(root[0])["error.type"] != "cancelled" || attrs(root[0])["launchdarkly.run.cancelled"] != "true" {
 		t.Errorf("abandoned root = %v", root)
 	}
 }
