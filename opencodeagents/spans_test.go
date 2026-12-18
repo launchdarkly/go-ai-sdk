@@ -171,3 +171,29 @@ func spanText(s sdktrace.ReadOnlySpan) string {
 	b.WriteString(s.Status().Description)
 	return b.String()
 }
+
+// A handler called directly, outside Config, whose stream consumer panics in
+// the loop body: the spans end as an abandonment, not as a failure.
+func TestDirectStreamConsumerPanicAbandons(t *testing.T) {
+	e := setup(t, nil)
+	f := newFake(t, fakeSpec{HoldMessage: true, Events: []map[string]any{assistant("m1"), delta("m1", "p1", "first")}})
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the consumer's panic was swallowed")
+			}
+		}()
+		for ev, err := range f.handler(t).Stream(bg, aiserver.HandlerRequest{Config: cfg(nil), UserInput: "q"}) {
+			if err == nil && ev.Type == aiserver.EventChunk {
+				panic("consumer bug")
+			}
+		}
+	}()
+	root := e.spans(SpanName)
+	if len(root) != 1 {
+		t.Fatalf("root spans = %v", root)
+	}
+	if a := attrs(root[0]); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" {
+		t.Errorf("root attrs = %v, want an abandonment", a)
+	}
+}

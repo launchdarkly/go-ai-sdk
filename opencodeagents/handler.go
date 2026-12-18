@@ -251,6 +251,7 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, onText fun
 		Tracer: PackageName, Name: SpanName, System: system, Operation: "invoke_agent", RequestModel: modelID,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 	fail := func(err error) (result, error) {
 		r.Fail(err)
 		return result{}, err
