@@ -464,7 +464,7 @@ func TestStreaming(t *testing.T) {
 	}
 }
 
-// A consumer that stops early ends every span as abandoned.
+// A consumer that stops early ends every span as abandoned, a cancellation.
 func TestStreamAbandoned(t *testing.T) {
 	h, _, exp := setup(t, streamTurn([]string{"a", "b", "c"}, 1, 1))
 	n := 0
@@ -477,7 +477,8 @@ func TestStreamAbandoned(t *testing.T) {
 		t.Fatalf("events %d spans %d", n, len(spans))
 	}
 	for _, s := range spans {
-		if spanAttrs(s)["launchdarkly.stream.abandoned"] != "true" || s.Status().Code != codes.Unset {
+		if a := spanAttrs(s); a["launchdarkly.stream.abandoned"] != "true" || a["error.type"] != "cancelled" ||
+			a["launchdarkly.run.cancelled"] != "true" || s.Status().Code != codes.Error {
 			t.Errorf("%s: %v %v", s.Name(), spanAttrs(s), s.Status())
 		}
 	}

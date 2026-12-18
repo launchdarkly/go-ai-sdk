@@ -4,7 +4,7 @@
 
 Tier 1 handler package. The handler's `ProvidesFor` field is `{"*", "messages"}`: the wildcard fallback for any
 messages-mode variation, or, with `Options.Providers`, for the listed providers only (`ProviderHandler.WithProviders`). Built on the SDK's own [`llms`](../llms) package (model interface plus
-built-in OpenAI Chat Completions, Anthropic Messages and Bedrock Converse models). LangChain has
+built-in OpenAI Chat Completions, Anthropic Messages, Bedrock Converse and Gemini models). LangChain has
 no official Go SDK, and the community ports were removed.
 
 ## File map
@@ -26,11 +26,11 @@ var ErrMaxSteps, ErrNoToolHandler, ErrEmptyResponse
 type ModelFactory func(cfg aiserver.AiConfig) (llms.Model, error)
 type Options struct{ Model llms.Model; ModelFactory ModelFactory; MaxRetries *int; CaptureContent aiserver.ContentCapture; Providers []string }
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error)
-type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; Variables; Handler Options }
+type InvokeOptions struct{ ToolHandlers; Registry; SkipJudges; SkipShadows; ShadowTimeout; Variables; Handler Options }
 func LangChainMessages(ctx, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
 
-`Options.MaxRetries` is the retry count on the built-in model the handler builds: `option.WithMaxRetries` through `RequestOptions` for OpenAI and Anthropic, and `MaxRetries+1` attempts on the AWS client for Bedrock (never 0, which the AWS SDK reads as its default). nil keeps each SDK's default. `NewHandler` and `LangChainMessages` refuse a negative count, or `MaxRetries` with `Model` or `ModelFactory`, with an error naming `MaxRetries`.
+`Options.MaxRetries` is the retry count on the built-in model the handler builds: `option.WithMaxRetries` through `RequestOptions` for OpenAI and Anthropic, `MaxRetries+1` attempts on the AWS client for Bedrock (never 0, which the AWS SDK reads as its default), and `MaxRetries+1` `HTTPRetryOptions.Attempts` for Gemini. nil keeps each SDK's default. `NewHandler` and `LangChainMessages` refuse a negative count, or `MaxRetries` with `Model` or `ModelFactory`, with an error naming `MaxRetries`.
 
 `Options.CaptureContent` gates prompt, completion, tool and judge-explanation content on spans:
 `aiserver.CaptureDefault` (the zero value) follows `aiserver.Configure`, else on;
@@ -45,7 +45,7 @@ func LangChainMessages(ctx, configKey, userInput string, userCtx ldcontext.Conte
 ## Implementation details
 
 - **`config`** — `langchainwire.ModelConfig` applies the Bedrock `model.region` prefix. `provider.name`
-  (lowercased, `openai` when empty, `aws.bedrock` for `bedrock`) is `gen_ai.provider.name` (`gen_ai.system` is always `langchain`) and picks the built-in model.
+  (lowercased, `openai` when empty, `aws.bedrock` for `bedrock`, `gcp.gemini` for `gemini`) is `gen_ai.provider.name` (`gen_ai.system` is always `langchain`) and picks the built-in model.
   `model.parameters` maps to `llms.CallOption`s; `model.custom` is never read. `tools` are
   filtered by `handlerkit.CallableTools` and sent with `llms.WithTools`, sorted by name.
   `outputFormat` (blocking only) adds `llms.WithJSONMode()` plus the schema instruction on the
@@ -67,10 +67,12 @@ func LangChainMessages(ctx, configKey, userInput string, userCtx ldcontext.Conte
   Anthropic `InputTokens`/`OutputTokens`/`CacheReadInputTokens`/`CacheCreationInputTokens`
   (input is uncached; cache is folded in), OpenAI `PromptTokens`/`CompletionTokens`/
   `PromptCachedTokens` (input already includes cache), Bedrock `input_tokens`/`output_tokens`.
-  The handler returns `{input_tokens, output_tokens}` with cache-inclusive input.
+  The handler returns uncached `input_tokens`, `output_tokens` and, when any cache tokens exist,
+  `cache_read_input_tokens` and `cache_creation_input_tokens` (`kitbase.HandlerUsage`).
 - **Streaming** — `llms.WithStreamingFunc`; each text chunk is one `chunk` event. Breaking out
   of the iterator makes the callback return an error, which stops the provider stream, and the
-  spans end as abandoned. `done.output` is every turn's text joined.
+  spans end as abandoned, ERROR with `error.type` `cancelled` (UNSET in a judge).
+  `done.output` is every turn's text joined.
 
 ## OTel setup
 

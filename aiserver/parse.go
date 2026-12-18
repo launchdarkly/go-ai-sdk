@@ -8,6 +8,17 @@ import (
 
 var skillKeyRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
+// parseManagedInCode reads `_ldMeta.managedInCode`: set only when the value
+// is a JSON boolean, so a missing field or any other value (a string, a
+// number, null) is nil, which means code-owned.
+func parseManagedInCode(meta map[string]any) *bool {
+	b, ok := meta["managedInCode"].(bool)
+	if !ok {
+		return nil
+	}
+	return &b
+}
+
 func isObject(v any) (map[string]any, bool) {
 	m, ok := v.(map[string]any)
 	return m, ok

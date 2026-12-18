@@ -405,6 +405,22 @@ type RunOptions struct {
 	// default (2s and 3m).
 	PollInterval time.Duration
 	PollTimeout  time.Duration
+	// PollIntervalExact and PollTimeoutExact, when non-nil, replace
+	// PollInterval and PollTimeout and are used as given, so zero is a real
+	// zero: no wait between polls, or a single poll before the deadline.
+	// A negative PollInterval or PollTimeout is still rejected when its
+	// Exact field is set.
+	PollIntervalExact *time.Duration
+	PollTimeoutExact  *time.Duration
+	// GitHub links the run to the GitHub repository, commit and pull
+	// request it came from. In GitHub Actions these are detected from
+	// GITHUB_REPOSITORY, GITHUB_SHA, and GITHUB_REF or the event payload; a
+	// field set here overrides the detected value, and outside GitHub
+	// Actions only the fields set here are sent. A run with any of them is
+	// recorded with source "github". nil detects; set Disable to turn
+	// detection off and record an ordinary API run. Checked before any
+	// network I/O.
+	GitHub *GitHubOptions
 }
 
 // EvalVerdict is LaunchDarkly's ruling on a run, or on one criterion, against a
