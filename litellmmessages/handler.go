@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/openai/openai-go/v3"
@@ -158,6 +159,12 @@ type InvokeOptions struct {
 	ToolHandlers map[string]aiserver.ToolHandler
 	Registry     *aiserver.Registry
 	SkipJudges   bool
+	// SkipShadows returns shadow requests in ProviderResponse.ShadowTasks
+	// instead of running them in the background.
+	SkipShadows bool
+	// ShadowTimeout bounds each shadow request's handler. Zero means 30
+	// seconds; a negative value makes the call return an error.
+	ShadowTimeout time.Duration
 	// Variables are passed to Invoke, not to the config.
 	Variables map[string]any
 	// Handler configures the handler built for this call.
@@ -167,6 +174,10 @@ type InvokeOptions struct {
 // LiteLLMMessages invokes configKey through a fresh LiteLLM messages handler
 // (litellmMessages). A NewHandler error is returned as this call's error.
 // opts may be nil.
+//
+// It runs the config's sampled shadow requests in the background, as
+// aiserver.Config does, each bounded by ShadowTimeout; SkipShadows returns
+// them in ProviderResponse.ShadowTasks instead.
 func LiteLLMMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error) {
 	handlerkit.ReportUsage("litellm-messages.litellmMessages", PackageName, PackageVersion)
 	if opts == nil {
@@ -179,6 +190,7 @@ func LiteLLMMessages(ctx context.Context, configKey, userInput string, userCtx l
 	return sdkapi.Config(aiserver.ConfigArgs{
 		Key: configKey, Handlers: []*aiserver.ProviderHandler{h},
 		ToolHandlers: opts.ToolHandlers, Registry: opts.Registry, SkipJudges: opts.SkipJudges,
+		SkipShadows: opts.SkipShadows, ShadowTimeout: opts.ShadowTimeout,
 	}).Invoke(ctx, userInput, userCtx, aiserver.WithVariables(opts.Variables))
 }
 
