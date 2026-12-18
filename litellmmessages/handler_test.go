@@ -600,9 +600,17 @@ func TestStreamAbandonmentClosesTheBody(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the response body was not closed after the consumer stopped")
 	}
+	// An abandoned run is a cancelled one: every span ends, marked abandoned, with
+	// the cancelled status the handler kit gives it (not a provider error).
 	for _, s := range exp.GetSpans().Snapshots() {
-		if s.EndTime().IsZero() || s.Status().Code.String() == "Error" {
-			t.Errorf("span %s: ended=%v status=%v; abandonment ends every span without an error", s.Name(), !s.EndTime().IsZero(), s.Status())
+		abandoned := false
+		for _, kv := range s.Attributes() {
+			if string(kv.Key) == "launchdarkly.stream.abandoned" && kv.Value.AsBool() {
+				abandoned = true
+			}
+		}
+		if s.EndTime().IsZero() || !abandoned || s.Status().Description != "cancelled: the stream consumer stopped reading" {
+			t.Errorf("span %s: ended=%v abandoned=%v status=%v; abandonment ends every span as cancelled", s.Name(), !s.EndTime().IsZero(), abandoned, s.Status())
 		}
 	}
 	if len(spansByName(exp)[SpanName]) != 1 {
