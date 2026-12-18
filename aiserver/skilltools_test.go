@@ -203,6 +203,34 @@ func TestUnreadStoreLeavesTheConfigUnmergedForARetry(t *testing.T) {
 	}
 }
 
+// A merge some skill went unanswered for is not final: no partial result is
+// kept, and the config stays unmarked so a later call retries every skill.
+func TestAPartiallyAnsweredMergeIsNotFinal(t *testing.T) {
+	logs := captureLogs(t)
+	ready := map[skillPin]bool{s1: true, s2: false}
+	prev := bridge.SkillTools
+	bridge.SkillTools = func(key string, version int) ([]Tool, bool) {
+		ts := []Tool{skillTool("from-"+key, "")}
+		return ts, ready[skillPin{key, version}]
+	}
+	t.Cleanup(func() { bridge.SkillTools = prev; resetSkillToolWarnings() })
+	resetSkillToolWarnings()
+
+	partial := withSkillTools("cfg", parsedWithSkills(t, nil, s1, s2))
+	if partial.skillToolsMerged || len(partial.Tools) != 0 {
+		t.Fatalf("a partially answered merge must add nothing and stay unmerged: marked=%v tools=%v",
+			partial.skillToolsMerged, keys(partial.Tools))
+	}
+	ready[s2] = true
+	full := withSkillTools("cfg", partial)
+	if got := keys(full.Tools); !slices.Equal(got, []string{"from-s1", "from-s2"}) || !full.skillToolsMerged {
+		t.Fatalf("the retry must add every skill's tools: %v", got)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", logs)
+	}
+}
+
 // The skills package not being linked in is permanent, so such a config is
 // marked at once; the store itself being unset is not, so a config with
 // skills attached stays unmerged until one answers.

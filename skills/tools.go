@@ -17,25 +17,29 @@ func init() {
 
 // skillTools returns the tools of one attached skill, read through the core
 // retrieval path so no usage is reported. The second value is false when no
-// store answered — none is set, or the one set is not yet initialized — so
-// the caller merges no tools but can retry once one is ready. A ready store
-// answers true even when the skill is unreadable or holds no tools: the
-// envelope never changes, so a retry would find the same answer.
+// ready store answered — none is set, or the one set has not finished its
+// first payload — so the caller merges no tools for that skill but can retry
+// once the store is ready; it is false for every skill while the store is
+// not initialized, even one it can already read, so a partially filled store
+// never looks final. A ready store answers true even when the skill is
+// unreadable or holds no tools: the envelope never changes, so a retry would
+// find the same answer.
 func skillTools(key string, version int) ([]aiserver.Tool, bool) {
 	s := currentStore()
 	if s == nil {
 		return nil, false
 	}
 	res := resolveFromStore(s, key, version)
+	if !storeIsInitialized(s) {
+		// The store has not answered its first payload yet. This warns once
+		// for the skill in this state; once the store is ready, an
+		// unreadable skill warns once more on the unreadable kind.
+		msg := fmt.Sprintf("skill '%s' version %d adds no tools yet (%s): the skill store is not initialized; a later run may offer them", safeKey(key), version, res.reason)
+		warnOnce(toolWarning{key, version, "", warnNotReady}, msg, "reason", string(res.reason))
+		return nil, false
+	}
 	if res.skill == nil {
 		msg := fmt.Sprintf("skill '%s' version %d adds no tools (%s): %s", safeKey(key), version, res.reason, res.err)
-		if !storeIsInitialized(s) {
-			// The store has not answered its first payload yet. This warns
-			// once for the skill in this state; once the store is ready, an
-			// unreadable skill warns once more on the unreadable kind.
-			warnOnce(toolWarning{key, version, "", warnNotReady}, msg, "reason", string(res.reason))
-			return nil, false
-		}
 		warnOnce(toolWarning{key, version, "", warnUnreadable}, msg, "reason", string(res.reason))
 		return nil, true
 	}

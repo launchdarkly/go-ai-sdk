@@ -257,6 +257,30 @@ func TestDecodeSkillToolsClonesACyclicSchema(t *testing.T) {
 	}
 }
 
+// While the store is not initialized nothing is final, not even a skill the
+// store can already read: the caller gets no tools and can retry, and the
+// readable skill adds no warning once the store is ready.
+func TestUninitializedStoreIsNeverFinalEvenWhenReadable(t *testing.T) {
+	_, logs := setup(t)
+	p := &probeStore{SkillStore: NewInMemorySkillStore(map[string]any{"k": rawSkillWithTools("pdf", 1, "x", []any{toolEntry("a")})})}
+	SetSkillStore(p)
+	for range 2 {
+		if ts, ready := skillTools("pdf", 1); ts != nil || ready {
+			t.Fatalf("before init: tools = %v ready = %v", ts, ready)
+		}
+	}
+	if w := warnings(logs); len(w) != 1 {
+		t.Fatalf("want one warning before init, got %v", logs.all())
+	}
+	p.ready = true
+	if ts, ready := skillTools("pdf", 1); !ready || !slices.Equal(toolNames(ts), []string{"a"}) {
+		t.Fatalf("after init: tools = %v ready = %v", ts, ready)
+	}
+	if w := warnings(logs); len(w) != 1 {
+		t.Fatalf("a readable skill must not warn once the store is ready: %v", logs.all())
+	}
+}
+
 // "Bad tool data drops only that tool"
 
 func TestToolsNotAnArrayDropsEveryTool(t *testing.T) {

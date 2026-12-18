@@ -19,13 +19,14 @@ import (
 // the first skill's, each with a warning. A skill that cannot be read, or no
 // skills package or store, adds nothing.
 //
-// A config whose skills were read through a store is marked as merged, and a
-// marked config is returned unchanged, reading no skill and logging nothing:
-// merging again would find each skill tool already in cfg.Tools and warn as
-// for a variation conflict. A config the merge could not consult a store for
-// — none is set, or the one set is not yet initialized — is returned
-// unmarked, so a later call retries, like the other SDKs: a config resolved
-// during startup still gets its skills' tools once the store is ready.
+// A config whose every attached skill was answered by a ready store is
+// marked as merged, and a marked config is returned unchanged, reading no
+// skill and logging nothing: merging again would find each skill tool
+// already in cfg.Tools and warn as for a variation conflict. A config some
+// skill went unanswered for — no store is set, or the one set is not yet
+// initialized — is returned unmarked, so a later call retries, like the
+// other SDKs: a config resolved during startup still gets its skills' tools
+// once the store is ready.
 func withSkillTools(configKey string, cfg AiConfig) AiConfig {
 	if cfg.skillToolsMerged {
 		return cfg
@@ -44,7 +45,7 @@ func withSkillTools(configKey string, cfg AiConfig) AiConfig {
 	}
 	tools := maps.Clone(cfg.Tools)
 	from := map[string]string{} // tool key → "skill-key@version" that added it
-	consulted := false
+	complete := true
 	for _, r := range refs {
 		// kitParseAiConfig has validated every entry.
 		ref, _ := r.(map[string]any)
@@ -54,11 +55,12 @@ func withSkillTools(configKey string, cfg AiConfig) AiConfig {
 		skill := fmt.Sprintf("%s@%d", skillKey, version)
 		ts, ready := resolve(skillKey, version)
 		if !ready {
-			// No store was ready to answer; leave the config unmerged so a
-			// later call retries.
+			// No store was ready to answer this skill, so the merge is not
+			// final: leave the config unmerged, discarding any tools other
+			// skills added, so a later call retries them all.
+			complete = false
 			continue
 		}
-		consulted = true
 		for _, t := range ts {
 			if _, own := cfg.Tools[t.Name]; own {
 				warnSkillToolOnce(configKey, skill, t.Name, fmt.Sprintf(
@@ -81,7 +83,7 @@ func withSkillTools(configKey string, cfg AiConfig) AiConfig {
 			from[t.Name] = skill
 		}
 	}
-	if !consulted {
+	if !complete {
 		return cfg
 	}
 	cfg.skillToolsMerged = true

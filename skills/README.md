@@ -78,9 +78,10 @@ has. With no store, nothing is added and nothing is logged. These reads report n
 
 The merge runs once per resolution. The node configs of `aiserver.ResolveGraph` (`GraphNode.Config`)
 include their skills' tools. Core marks a config whose skills it read through a store, and merging a
-marked config again changes nothing, reads no skill and logs no conflict warning; a config resolved
-while no store was ready is returned unmarked, so a later call retries and a config resolved during
-startup still gets its skills' tools once the store is. The native graph adapters
+marked config again changes nothing, reads no skill and logs no conflict warning; a config some attached
+skill went unanswered for — no store is set, or the one set has not finished its first payload — is
+returned unmarked with nothing added, so a later call retries every skill and a config resolved
+during startup still gets its skills' tools once the store is. The native graph adapters
 (`openaiagents`, `claudeagents`, `langchainagents`) always run each node's config through the same
 merge, so a `GraphNode.Config` you replace with an unmerged config still gets its skills' tools,
 and a merged one is offered as it is. `aiserver.InspectConfig` returns only the variation's own
