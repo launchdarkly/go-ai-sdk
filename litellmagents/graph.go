@@ -71,18 +71,14 @@ func ToLiteLLMAgents(def *aiserver.GraphDefinition, opts *NativeGraphOptions) (*
 
 // buildAgents makes one agent per reachable node, then wires a handoff for
 // each outgoing edge, so cycles need no build order. Instructions come from
-// each node's config with variables applied; tools are tracked for the
-// context when tracking is true.
-func (g *NativeGraph) buildAgents(ctx context.Context, variables map[string]any, runID string, tracking bool) (map[string]*agent, error) {
+// each node's config with variables applied. Tools are wrapped for tracking
+// on each entry into the node (agentStart), under that entry's run id.
+func (g *NativeGraph) buildAgents(ctx context.Context, variables map[string]any) (map[string]*agent, error) {
 	agents := map[string]*agent{}
 	var order []*aiserver.GraphNode
 	if _, err := g.def.Traverse(ctx, func(_ context.Context, n *aiserver.GraphNode, _ map[string]any) (any, error) {
-		handlers := g.opts.ToolHandlers
-		if tracking {
-			handlers = handlerkit.WrapToolHandlers(handlers, g.opts.Context, handlerkit.NodeTrackData(n, g.def.Key, runID))
-		}
 		system := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: n.Config, Variables: variables}, aiserver.ModeAgent).System
-		a := newAgent(sanitizeName(n.Key), system, n.Config, handlers)
+		a := newAgent(sanitizeName(n.Key), system, n.Config, g.opts.ToolHandlers)
 		a.key = n.Key
 		agents[n.Key] = a
 		order = append(order, n)
@@ -149,6 +145,7 @@ func (g *NativeGraph) Invoke(ctx context.Context, input string, opts ...aiserver
 	}
 	n.graphEvent("$ld:ai:graph:duration:total", nil, float64(time.Since(start).Milliseconds()))
 	if err != nil {
+		span.SetAttributes(handlerkit.FailureAttributes(spanCtx, err)...)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		n.graphEvent("$ld:ai:graph:invocation_failure", nil, 1)
@@ -186,8 +183,10 @@ type nativeRun struct {
 
 type segment struct {
 	a     *agent
-	from  *agent // nil for the root
+	from  *agent             // nil for the root
+	td    aiserver.TrackData // this entry's, under its own run id
 	span  kitbase.Run
+	spent func() aiserver.TokenUsage // what the node run reported, for a failed entry's token events
 	start time.Time
 	usage kitbase.SpanUsage
 	model string
@@ -223,22 +222,31 @@ func (n *nativeRun) hooks() agentloop.Hooks {
 }
 
 // agentStart records a node's first entry ($ld:ai:graph:node, once per node)
-// and opens the node run.
+// and opens the node run. Each entry is its own model call, so it is tracked
+// as its own run: it mints a run id, and the node's tools are rewrapped so
+// their $ld:ai:tool_call events carry it. The runner calls tools only on its
+// own goroutine, after this hook, so the swap needs no lock.
 func (n *nativeRun) agentStart(a *agent) {
 	if !slices.Contains(n.path, a.key) {
 		n.path = append(n.path, a.key)
 		n.graphEvent("$ld:ai:graph:node", map[string]any{"nodeKey": a.key, "index": len(n.path) - 1}, 1)
 	}
+	def := n.g.def
+	td := handlerkit.NodeTrackData(def.GetNode(a.key), def.Key, uuid.NewString())
+	if n.tracking {
+		a.handlers = handlerkit.WrapToolHandlers(n.g.opts.ToolHandlers, n.userCtx, td)
+	}
 	p := handlerkit.Prompt{System: a.instructions}
 	if n.from == nil {
 		p.Turns = n.rootTurns
 	}
-	span := handlerkit.StartHandlerRun(n.ctx, kitbase.HandlerSpanOptions{
+	scoped, spent := handlerkit.WithCallScope(n.ctx) // the node's spans label its failure; spent is what it cost
+	span := handlerkit.StartHandlerRun(scoped, kitbase.HandlerSpanOptions{
 		Tracer: PackageName, System: system, Operation: operation, RequestModel: a.model,
 		ProviderName: n.providerName(a), NoRoot: true,
 	}, aiserver.HandlerRequest{}, p) // a node's spans nest under the graph span
 	n.runner.Span = span
-	n.seg = &segment{a: a, from: n.from, span: span, start: time.Now()}
+	n.seg = &segment{a: a, from: n.from, td: td, span: span, start: time.Now(), spent: spent}
 }
 
 // providerName is gen_ai.provider.name for a node, as on the handler's span.
@@ -254,13 +262,15 @@ func (n *nativeRun) endSegment(err error, output string) {
 		return
 	}
 	n.seg = nil
-	def := n.g.def
-	td := handlerkit.NodeTrackData(def.GetNode(s.a.key), def.Key, n.runID)
+	td := s.td
 	n.nodeEvent("$ld:ai:duration:total", td, float64(time.Since(s.start).Milliseconds()))
 	handoff := "$ld:ai:graph:handoff_success"
 	if err != nil {
 		s.span.Fail(err)
 		n.nodeEvent("$ld:ai:generation:error", td, 1)
+		if n.tracking {
+			handlerkit.TrackTokens(n.userCtx, td, s.spent()) // tokens spent before the node failed
+		}
 		handoff = "$ld:ai:graph:handoff_failure"
 	} else {
 		s.span.Finish(s.model, output)
@@ -292,7 +302,7 @@ func (g *NativeGraph) run(ctx context.Context, variables map[string]any, n *nati
 	if err != nil {
 		return agentloop.Result{}, err
 	}
-	agents, err := g.buildAgents(ctx, variables, n.runID, n.tracking)
+	agents, err := g.buildAgents(ctx, variables)
 	if err != nil {
 		return agentloop.Result{}, err
 	}

@@ -201,6 +201,7 @@ func (h *agentHandler) run(ctx context.Context, req aiserver.HandlerRequest, onT
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
 	span := handlerkit.StartHandlerRun(ctx, spanOptions(cfg), req, p)
 	defer span.EndOnPanic()
+	onText = span.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 
 	client, err := h.client(cfg)
 	if err != nil {
