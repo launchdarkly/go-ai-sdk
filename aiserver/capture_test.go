@@ -413,6 +413,47 @@ func TestCopiedHandlerKeepsTheCopysSetting(t *testing.T) {
 	}
 }
 
+// A WithProviders copy owns its capture setting on a direct call: its own
+// CaptureOff applies, and a later change to the original does not leak in.
+func TestWithProvidersCopyOwnsItsCaptureSetting(t *testing.T) {
+	freshOptions(t)
+	var got bool
+	probe := func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		got = telemetry.Enabled(ctx)
+		return HandlerResult{Output: "ok"}, nil
+	}
+	stream := func(ctx context.Context, _ HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
+		got = telemetry.Enabled(ctx)
+		return func(func(HandlerStreamEvent, error) bool) {}
+	}
+	orig := createHandler(ProvidesFor{kitbase.WildcardProvider, ModeMessages}, probe, stream, CaptureDefault)
+	cp, err := orig.WithProviders("P")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.CaptureContent = CaptureOff
+	got = true
+	if _, err := cp.Invoke(bg, HandlerRequest{}); err != nil || got {
+		t.Fatalf("copy set to CaptureOff must not capture on a direct call: got=%v err=%v", got, err)
+	}
+	got = true
+	for range cp.Stream(bg, HandlerRequest{}) {
+	}
+	if got {
+		t.Fatal("copy set to CaptureOff must not capture on a direct Stream call")
+	}
+	cp.CaptureContent = CaptureOn
+	orig.CaptureContent = CaptureOff
+	got = false
+	if _, err := cp.Invoke(bg, HandlerRequest{}); err != nil || !got {
+		t.Fatalf("copy must not follow the original's later CaptureOff: got=%v err=%v", got, err)
+	}
+	got = true
+	if _, err := orig.Invoke(bg, HandlerRequest{}); err != nil || got {
+		t.Fatalf("original keeps its own setting: got=%v err=%v", got, err)
+	}
+}
+
 // The core's binding is consumed by the routed handler's wrapper only: a
 // handler that handler calls (directly or from a tool) binds its own setting.
 func TestCoreBindingIsConsumedOnce(t *testing.T) {

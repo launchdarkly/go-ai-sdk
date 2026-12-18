@@ -1,7 +1,9 @@
 package aiserver
 
 import (
+	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 
@@ -22,6 +24,19 @@ func (h *ProviderHandler) WithProviders(providers ...string) (*ProviderHandler, 
 	}
 	c := *h
 	c.Providers = list
+	// The copy's functions still close over h, so a direct call would read
+	// h.CaptureContent. Bind the copy's own setting first; the original
+	// wrapper keeps that binding, as it does on the core call path.
+	if invoke := h.Invoke; invoke != nil {
+		c.Invoke = func(ctx context.Context, req HandlerRequest) (HandlerResult, error) {
+			return invoke(bindCall(ctx, c.CaptureContent), req)
+		}
+	}
+	if stream := h.Stream; stream != nil {
+		c.Stream = func(ctx context.Context, req HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
+			return stream(bindCall(ctx, c.CaptureContent), req)
+		}
+	}
 	return &c, nil
 }
 
