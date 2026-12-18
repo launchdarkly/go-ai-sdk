@@ -402,7 +402,9 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 				if ferr != nil {
 					out = ferr.Error()
 				}
-				r.ToolResult(span, out)
+				if ferr == nil {
+					r.ToolResult(span, out) // a failed call's text goes to the model, not the span
+				}
 				r.EndTool(span, ferr)
 				results = append(results, anthropic.NewToolResultBlock(b.ID, aiserver.ToolResultString(out), ferr != nil))
 			}

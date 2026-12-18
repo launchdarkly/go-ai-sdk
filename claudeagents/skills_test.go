@@ -723,6 +723,26 @@ func TestSkillToolCall(t *testing.T) {
 	}
 }
 
+// A failed Skill call leaves no gen_ai.tool.call.result on its span (the error
+// text goes to the model only), as for the host built-ins; a good one keeps it.
+func TestSkillToolFailedCallWritesNoResult(t *testing.T) {
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			good, bad := toolResp("Skill", `{"skill":"launchdarkly:a"}`), toolResp("Skill", `{"skill":"launchdarkly:nope"}`)
+			if path == "stream" {
+				good, bad = sseTool("Skill", `{"skill":"launchdarkly:a"}`), sseTool("Skill", `{"skill":"launchdarkly:nope"}`)
+			}
+			e := setup(t, nil, good, bad, reply(path, "done"))
+			skillStore(t)
+			err := run(e.skillsHandler(t, t.TempDir()), path, aiserver.HandlerRequest{Config: skillsCfg([]ref{{"a", 2}}), UserInput: "q"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkToolErrorSpans(t, e.spans("execute_tool Skill"), "execute_tool Skill", "execute_tool Skill")
+		})
+	}
+}
+
 // The parent is resolved to its real path before use: a symlinked parent
 // retargeted mid-run still serves the skill and removes the right directory,
 // and a dangling one fails before any model request.
