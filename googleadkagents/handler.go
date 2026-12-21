@@ -152,7 +152,9 @@ func (h *handler) resolveModel(ctx context.Context, cfg aiserver.AiConfig) (mode
 	}
 	providerName := strings.ToLower(cfg.Provider.Name)
 	modelName := cfg.Model.Name
-	if !googleProviders[providerName] {
+	// A slash-qualified name (openai/gpt-4o) is not a Gemini model id; route it
+	// like a non-Google provider, as the JavaScript handler does.
+	if !googleProviders[providerName] || strings.Contains(modelName, "/") {
 		return nil, fmt.Errorf("%w: provider %q model %q", ErrNonGeminiNoModel, providerName, modelName)
 	}
 	clientCfg := &genai.ClientConfig{}
