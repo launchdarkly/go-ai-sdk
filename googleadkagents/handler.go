@@ -15,6 +15,7 @@ import (
 	"iter"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -659,14 +660,15 @@ func stringSliceParam(params map[string]any, keys ...string) ([]string, bool) {
 
 // buildOutputSchema converts a variation's raw outputFormat (map[string]any
 // JSON Schema) into a *genai.Schema suitable for llmagent.Config.OutputSchema.
-// Returns nil when outputFormat is nil or empty. The schema root is always
-// type OBJECT with required listing every property key and no additional
-// properties, matching the OpenAI agents pattern.
+// Returns nil when outputFormat is nil or empty. The authored root type is
+// kept; the root defaults to OBJECT only when it sets neither type nor anyOf.
+// Type arrays such as ["object","null"] become a type plus nullable. For an
+// object root, required lists every property key.
 func buildOutputSchema(outputFormat map[string]any) *genai.Schema {
 	if len(outputFormat) == 0 {
 		return nil
 	}
-	b, err := json.Marshal(outputFormat)
+	b, err := json.Marshal(normalizeSchemaTypes(outputFormat))
 	if err != nil {
 		return nil
 	}
@@ -674,9 +676,11 @@ func buildOutputSchema(outputFormat map[string]any) *genai.Schema {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return nil
 	}
-	s.Type = genai.TypeObject
+	if s.Type == "" && len(s.AnyOf) == 0 {
+		s.Type = genai.TypeObject
+	}
 	// Ensure all property keys are listed in Required.
-	if len(s.Properties) > 0 {
+	if s.Type == genai.TypeObject && len(s.Properties) > 0 {
 		seen := map[string]bool{}
 		for _, r := range s.Required {
 			seen[r] = true
@@ -686,8 +690,82 @@ func buildOutputSchema(outputFormat map[string]any) *genai.Schema {
 				s.Required = append(s.Required, k)
 			}
 		}
+		slices.Sort(s.Required)
 	}
 	return &s
+}
+
+// normalizeSchemaTypes returns a copy of a JSON Schema map in the shape
+// genai.Schema reads: type names upper-cased, and a type array turned into a
+// single type plus nullable (or anyOf when it names several non-null types).
+// It recurses through properties, items and anyOf and never changes its input.
+func normalizeSchemaTypes(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	switch t := in["type"].(type) {
+	case string:
+		out["type"] = strings.ToUpper(t)
+	case []any, []string:
+		var names []string
+		switch tt := t.(type) {
+		case []string:
+			names = tt
+		case []any:
+			for _, e := range tt {
+				if n, ok := e.(string); ok {
+					names = append(names, n)
+				}
+			}
+		}
+		var kinds []string
+		for _, n := range names {
+			if strings.EqualFold(n, "null") {
+				out["nullable"] = true
+			} else {
+				kinds = append(kinds, strings.ToUpper(n))
+			}
+		}
+		delete(out, "type")
+		switch len(kinds) {
+		case 0:
+		case 1:
+			out["type"] = kinds[0]
+		default:
+			branches := make([]any, 0, len(kinds))
+			for _, k := range kinds {
+				branches = append(branches, map[string]any{"type": k})
+			}
+			out["anyOf"] = branches
+		}
+	}
+	if props, ok := in["properties"].(map[string]any); ok {
+		np := make(map[string]any, len(props))
+		for k, v := range props {
+			if m, ok := v.(map[string]any); ok {
+				np[k] = normalizeSchemaTypes(m)
+			} else {
+				np[k] = v
+			}
+		}
+		out["properties"] = np
+	}
+	if items, ok := in["items"].(map[string]any); ok {
+		out["items"] = normalizeSchemaTypes(items)
+	}
+	if branches, ok := out["anyOf"].([]any); ok {
+		nb := make([]any, len(branches))
+		for i, v := range branches {
+			if m, ok := v.(map[string]any); ok {
+				nb[i] = normalizeSchemaTypes(m)
+			} else {
+				nb[i] = v
+			}
+		}
+		out["anyOf"] = nb
+	}
+	return out
 }
 
 // --- Session seeding ---
