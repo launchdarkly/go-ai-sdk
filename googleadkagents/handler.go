@@ -874,14 +874,10 @@ func eventUsage(ev *session.Event) usageCounts {
 	if um == nil {
 		return usageCounts{}
 	}
-	input := int(um.PromptTokenCount)
-	// Thinking tokens are billed as output.
+	// Tool-use prompt tokens are input; thinking tokens are billed as output.
+	input := int(um.PromptTokenCount) + int(um.ToolUsePromptTokenCount)
 	output := int(um.CandidatesTokenCount) + int(um.ThoughtsTokenCount)
-	total := int(um.TotalTokenCount)
-	if total == 0 && (input > 0 || output > 0) {
-		total = input + output
-	}
-	return usageCounts{input: input, output: output, total: total}
+	return usageCounts{input: input, output: output, total: input + output}
 }
 
 // isFinal checks if the event is a final response.

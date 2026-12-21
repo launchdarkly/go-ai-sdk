@@ -178,7 +178,8 @@ func spanUsageFromResponse(resp *model.LLMResponse) (kitbase.SpanUsage, string) 
 	}
 	var u kitbase.SpanUsage
 	if m := resp.UsageMetadata; m != nil {
-		u.Input = float64(m.PromptTokenCount)
+		// Tool-use prompt tokens are input.
+		u.Input = float64(m.PromptTokenCount) + float64(m.ToolUsePromptTokenCount)
 		// Thinking tokens are billed as output.
 		u.Output = float64(m.CandidatesTokenCount) + float64(m.ThoughtsTokenCount)
 	}
