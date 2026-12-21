@@ -311,7 +311,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 	var consumerStopped bool
 
 	var turnHadPartials bool
-	for ev, runErr := range r.Run(span.Context(), "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
+	for ev, runErr := range r.Run(kitbase.SuppressScope(span.Context(), kitbase.AdkScope), "user", sessionID, userMsg, agent.RunConfig{StreamingMode: streamingMode}) {
 		if runErr != nil {
 			span.Fail(runErr)
 			return "", usage, false, runErr

@@ -348,7 +348,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 
 	var output string
 	var usage usageAccum
-	for ev, runErr := range r.Run(ctx, "user", sessionID, userMsg, agent.RunConfig{}) {
+	for ev, runErr := range r.Run(kitbase.SuppressScope(ctx, kitbase.AdkScope), "user", sessionID, userMsg, agent.RunConfig{}) {
 		if runErr != nil {
 			span.Fail(runErr)
 			return "", usage, runErr
