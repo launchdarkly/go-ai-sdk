@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -173,8 +174,9 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 		nodeStart := time.Now()
 		nodeCtx, spent := handlerkit.WithCallScope(ctx)
 
-		handoffTarget := ""
-		nodeOutput, nodeUsage, err := g.runNode(nodeCtx, current, currentInput, variables, seed, handlers, &handoffTarget)
+		ho := &handoff{}
+		nodeOutput, nodeUsage, err := g.runNode(nodeCtx, current, currentInput, variables, seed, handlers, ho)
+		handoffTarget := ho.get()
 		seed = nil
 		totalUsage.add(usageCounts{input: nodeUsage.input, output: nodeUsage.output, total: nodeUsage.total})
 
@@ -231,7 +233,7 @@ func (g *NativeGraph) runGraph(ctx context.Context, variables map[string]any, hi
 	return lastOutput, totalUsage, path, nil
 }
 
-func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, history []aiserver.Message, handlers map[string]aiserver.ToolHandler, handoffTarget *string) (string, usageAccum, error) {
+func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, input string, variables map[string]any, history []aiserver.Message, handlers map[string]aiserver.ToolHandler, ho *handoff) (string, usageAccum, error) {
 	cfg := node.Config
 	p := handlerkit.ComposePrompt(aiserver.HandlerRequest{Config: cfg, Variables: variables, History: history, UserInput: input}, aiserver.ModeAgent)
 
@@ -256,8 +258,12 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 
 	edges := g.def.EdgesFrom(node.Key)
 	nodeTools := buildTools(cfg, handlers)
-	for _, e := range edges {
+	ho.rank = make(map[string]int, len(edges))
+	for i, e := range edges {
 		targetKey := e.TargetKey
+		if _, dup := ho.rank[targetKey]; !dup {
+			ho.rank[targetKey] = i
+		}
 		desc, _ := e.Handoff["description"].(string)
 		if desc == "" {
 			targetNode := g.def.GetNode(targetKey)
@@ -265,7 +271,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 				desc = "Transfer control to " + targetKey
 			}
 		}
-		tt := makeTransferTool(targetKey, handoffTarget, desc)
+		tt := makeTransferTool(targetKey, ho, desc)
 		if tt != nil {
 			nodeTools = append(nodeTools, tt)
 		}
@@ -374,7 +380,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 			}
 		}
 		// Transfer ends the source turn: stop consuming further model output.
-		if handoffTarget != nil && *handoffTarget != "" {
+		if ho.get() != "" {
 			break
 		}
 	}
@@ -382,10 +388,34 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	return output, usage, nil
 }
 
+// handoff records the transfer a node's turn asked for. ADK runs the tool calls
+// of one model turn on separate goroutines, so every access goes through mu,
+// and when several transfers are requested the target listed first among the
+// node's edges wins, whichever goroutine ran last.
+type handoff struct {
+	mu     sync.Mutex
+	rank   map[string]int // edge order of each target; set before the run starts
+	target string
+}
+
+func (h *handoff) set(target string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.target == "" || h.rank[target] < h.rank[h.target] {
+		h.target = target
+	}
+}
+
+func (h *handoff) get() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.target
+}
+
 // makeTransferTool creates a transfer_to_<target> function tool for graph edges.
-func makeTransferTool(targetKey string, handoffTarget *string, description string) tool.Tool {
+func makeTransferTool(targetKey string, ho *handoff, description string) tool.Tool {
 	wrapper := func(ctx agent.Context, args map[string]any) (map[string]any, error) {
-		*handoffTarget = targetKey
+		ho.set(targetKey)
 		return map[string]any{
 			"transferred": targetKey,
 			"message":     "Handoff to " + targetKey + " recorded. " + targetKey + " takes over when your turn ends. Finish your own part, then end your turn. Do not answer for " + targetKey + ".",
