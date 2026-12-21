@@ -135,15 +135,19 @@ type Options struct {
 func NewHandler(opts Options) (*aiserver.ProviderHandler, error)
 
 type InvokeOptions struct {
-	ToolHandlers map[string]aiserver.ToolHandler
-	Registry     *aiserver.Registry
-	SkipJudges   bool
-	Variables    map[string]any
-	Handler      Options
+	ToolHandlers  map[string]aiserver.ToolHandler
+	Registry      *aiserver.Registry
+	SkipJudges    bool
+	SkipShadows   bool
+	ShadowTimeout time.Duration
+	Variables     map[string]any
+	Handler       Options
 }
 
 func BedrockMessages(ctx context.Context, configKey, userInput string, userCtx ldcontext.Context, opts *InvokeOptions) (aiserver.ProviderResponse, error)
 ```
+
+`BedrockMessages` runs the config's sampled shadow requests in the background, each bounded by `ShadowTimeout` (zero means 30 seconds; a negative value is an error). It passes only its own handler, so a shadow on another provider or mode runs only if `Registry` has a handler for it, and is otherwise skipped with a debug log.
 
 - `NewHandler` returns an error only when it must build a client and the AWS configuration cannot be loaded.
   With `Options.Client` it never fails.

@@ -159,6 +159,7 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 		Tracer: e.Tracer, Name: SpanName, System: GenAISystem, Operation: SpanName, RequestModel: id,
 	}, req, p)
 	defer r.EndOnPanic()
+	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
 	if err != nil {
 		r.Fail(err)
 		return "", usage, false, err
@@ -206,6 +207,9 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 		chat := r.StartChat(id)
 		res, stopped, terr := e.turn(r.Context(), in, onText)
 		usage.add(res.usage)
+		if stopped || terr != nil {
+			r.AddUsage(kitbase.Partial(spanUsage(res.usage))) // spent before the turn failed or was abandoned
+		}
 		if stopped {
 			r.Abandon()
 			return "", usage, true, nil

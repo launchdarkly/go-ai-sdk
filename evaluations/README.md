@@ -42,6 +42,9 @@ on every other span: `CaptureContent: aiserver.CaptureOff` on the handler, or
 handler call. Model, provider, usage, status, tool names and scores are written either way. The
 `$ld:ai:offline-evals:*` result events never carry any of this content.
 
+On the generation event, `usage` carries `inputTokens` (cache-inclusive), `outputTokens` and, when
+the handler reports cache tokens, `cacheReadInputTokens` and `cacheCreationInputTokens`.
+
 ## Example
 
 ```go

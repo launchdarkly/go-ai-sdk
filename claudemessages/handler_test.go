@@ -428,17 +428,19 @@ func TestStream(t *testing.T) {
 		t.Errorf("usage = %+v", u)
 	}
 
-	// Abandonment: break on the first chunk → root marked abandoned, status unset.
+	// Abandonment: break on the first chunk ends every span as a cancellation,
+	// marked abandoned.
 	exp.Reset()
 	for range h.Stream(bg, aiserver.HandlerRequest{Config: cfg(func(c *aiserver.AiConfig) { c.Instructions = "x" })}) {
 		break
 	}
 	for _, s := range exp.GetSpans().Snapshots() {
-		abandoned := false
+		abandoned, cancelled := false, false
 		for _, a := range s.Attributes() {
 			abandoned = abandoned || (a.Key == "launchdarkly.stream.abandoned" && a.Value.AsBool())
+			cancelled = cancelled || (a.Key == "error.type" && a.Value.AsString() == "cancelled")
 		}
-		if !abandoned || s.Status().Code != codes.Unset {
+		if !abandoned || !cancelled || s.Status().Code != codes.Error {
 			t.Errorf("%s: abandoned=%v status=%v", s.Name(), abandoned, s.Status().Code)
 		}
 	}

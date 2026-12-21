@@ -467,6 +467,7 @@ func (d *GraphDefinition) streamRoute(ctx context.Context, n *GraphNode, input s
 	for ev, serr := range executeAndStream(ctx, execArgs{
 		configKey: n.Key, config: cfg, meta: n.Meta, value: n.value, userCtx: d.userCtx, handler: h,
 		userInput: input, tools: tools, variables: o.Variables, graphKey: d.Key, history: o.History,
+		failureRules: true,
 	}, &done) {
 		if serr != nil {
 			return failed(serr)
@@ -703,7 +704,8 @@ func (g *AgentGraph) stream(ctx context.Context, input string, userCtx ldcontext
 		var last RouteResult
 		finished := false
 		// A panic from the consumer's loop body passes through emit and is
-		// abandonment; any other panic is a failed run. Both re-panic.
+		// abandonment; any other panic is a failed run. Both re-panic. An
+		// abandoned run is a cancelled one: it reports invocation_failure.
 		inYield := false
 		emit := func(ev GraphStreamEvent) bool {
 			inYield = true
@@ -715,6 +717,7 @@ func (g *AgentGraph) stream(ctx context.Context, input string, userCtx ldcontext
 			finished = true
 			trackGraph("$ld:ai:graph:duration:total", userCtx, runTD, nil, float64(time.Since(start).Milliseconds()))
 			trackGraph("$ld:ai:graph:invocation_failure", userCtx, runTD, nil, 1)
+			span.SetAttributes(failureAttributes(spanCtx, err)...)
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			span.End()
@@ -728,9 +731,10 @@ func (g *AgentGraph) stream(ctx context.Context, input string, userCtx ldcontext
 				failSpan(fmt.Errorf("graph node panicked: %v", r))
 				panic(r)
 			}
-			// consumer stopped: neither success nor failure
+			// The consumer stopped reading: the application cancelled the run,
+			// so it fails, labelled cancelled and abandoned.
 			span.SetAttributes(attribute.Bool("launchdarkly.stream.abandoned", true))
-			span.End()
+			failSpan(errStreamAbandoned)
 			if r != nil {
 				panic(r)
 			}

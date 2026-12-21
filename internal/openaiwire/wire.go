@@ -148,18 +148,18 @@ func Usage(u responses.ResponseUsage) kitbase.SpanUsage {
 }
 
 // RunUsage sums token counts over a run's responses.
-type RunUsage struct{ Input, Output int64 }
+type RunUsage struct{ Input, Output, CacheRead int64 }
 
 // Add accumulates one response's usage.
 func (u *RunUsage) Add(x responses.ResponseUsage) {
 	u.Input += x.InputTokens
 	u.Output += x.OutputTokens
+	u.CacheRead += x.InputTokensDetails.CachedTokens
 }
 
-// Raw is the handler-result usage. It omits cache keys: OpenAI input already
-// includes them and handlerkit.ParseUsage would fold them in a second time.
+// Raw is the handler-result usage.
 func (u RunUsage) Raw() map[string]any {
-	return map[string]any{"input_tokens": float64(u.Input), "output_tokens": float64(u.Output)}
+	return kitbase.HandlerUsage(kitbase.SpanUsage{Input: float64(u.Input), Output: float64(u.Output), CacheRead: float64(u.CacheRead)})
 }
 
 // FinishReason derives a semconv finish reason; the Responses API reports a
@@ -212,7 +212,9 @@ func ParseArguments(raw string) (map[string]any, error) {
 
 // StreamTurn performs one streamed provider call, passing each text delta to
 // onText. stopped reports that onText returned false; the HTTP body is
-// released either way. Errors are not prefixed; callers wrap them.
+// released either way. Errors are not prefixed; callers wrap them. A
+// response.failed event returns the failed response with the error, so the
+// usage it reports is still counted.
 func StreamTurn(ctx context.Context, client *openai.Client, params responses.ResponseNewParams, onText func(string) bool) (resp *responses.Response, stopped bool, err error) {
 	s := client.Responses.NewStreaming(ctx, params)
 	defer s.Close()
@@ -228,7 +230,8 @@ func StreamTurn(ctx context.Context, client *openai.Client, params responses.Res
 			r := ev.Response
 			final = &r
 		case "response.failed":
-			return nil, false, fmt.Errorf("response failed: %s", ev.Response.Error.Message)
+			r := ev.Response
+			return &r, false, fmt.Errorf("response failed: %s", ev.Response.Error.Message)
 		case "error":
 			return nil, false, fmt.Errorf("%s %s", ev.Code, ev.Message)
 		}

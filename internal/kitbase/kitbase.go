@@ -52,6 +52,18 @@ func (u *SpanUsage) Add(o SpanUsage) {
 	u.CacheCreation += o.CacheCreation
 }
 
+// HandlerUsage is the usage map a handler returns: input is uncached, so
+// handlerkit.ParseUsage folds the cache buckets back in exactly once.
+func HandlerUsage(u SpanUsage) map[string]any {
+	if u.CacheRead == 0 && u.CacheCreation == 0 {
+		return map[string]any{"input_tokens": u.Input, "output_tokens": u.Output}
+	}
+	return map[string]any{
+		"input_tokens": u.Input - u.CacheRead - u.CacheCreation, "output_tokens": u.Output,
+		"cache_read_input_tokens": u.CacheRead, "cache_creation_input_tokens": u.CacheCreation,
+	}
+}
+
 // SetUsageSpanAttributes writes the token usage span attributes and their
 // OpenLLMetry aliases. Total is always input + output.
 func SetUsageSpanAttributes(span trace.Span, u SpanUsage) {
@@ -146,21 +158,70 @@ type Run interface {
 	// StartTool opens an `execute_tool <name>` span, a sibling of the chat spans.
 	StartTool(name, callID string) trace.Span
 	// EndTool ends a tool span; a non-nil err marks it ERROR and, unless err
-	// is context.Canceled, sets error.type tool_error.
+	// is a cancellation, sets error.type tool_error. On a Config call a
+	// cancellation sets error.type cancelled and launchdarkly.run.cancelled.
 	EndTool(s trace.Span, err error)
 	// ToolArguments records a tool call's arguments, subject to the content gate.
 	ToolArguments(s trace.Span, arguments any)
 	// ToolResult records a tool call's result, subject to the content gate.
 	ToolResult(s trace.Span, result any)
-	// AddUsage accumulates usage that has no chat span of its own.
+	// AddUsage accumulates usage that has no chat span of its own, such as
+	// what a failed or abandoned turn had already reported (see Partial).
 	AddUsage(u SpanUsage)
 	// Finish ends the root on success.
 	Finish(responseModel, output string)
-	// Fail records err on every open span and the root.
+	// Fail records err on every open span and the root, with the usage
+	// reported so far. Outside a judge each span also gets error.type: the
+	// error's type (and http.response.status_code), or cancelled with
+	// launchdarkly.run.cancelled when the application cancelled the call.
 	Fail(err error)
 	// EndOnPanic, deferred right after StartHandlerRun, ends every open span
-	// ERROR on a panic, then re-panics.
+	// ERROR on a panic, then re-panics. A panic from the stream consumer's
+	// loop body ends them as Abandon does instead.
 	EndOnPanic()
-	// Abandon ends every open span as abandoned, with UNSET status.
+	// Consumer wraps a stream's onText callback, the one that yields chunks
+	// to the consumer, so a panic in the consumer's loop body is known to
+	// EndOnPanic as the consumer stopping, on a direct call too. It returns
+	// nil for nil.
+	Consumer(onText func(string) bool) func(string) bool
+	// Abandon ends every open span as abandoned when the stream consumer
+	// stops reading. That is a cancellation, on a Config call or a handler
+	// called directly: ERROR with error.type cancelled and
+	// launchdarkly.run.cancelled. In a judge the status stays UNSET.
 	Abandon()
+}
+
+// Partial marks u Unreported when it holds no tokens, so usage read from a
+// turn that failed or was abandoned before the provider reported any adds
+// nothing to the root.
+func Partial(u SpanUsage) SpanUsage {
+	u.Unreported = u.Unreported || (u.Input == 0 && u.Output == 0 && u.CacheRead == 0 && u.CacheCreation == 0)
+	return u
+}
+
+// APIErrorClass is the class the Anthropic and OpenAI TypeScript and Python
+// SDKs raise for an API error with this HTTP status, so error.type reads the
+// same in every LaunchDarkly AI SDK. The Go provider SDKs return one *Error
+// type for every status.
+func APIErrorClass(status int) string {
+	switch {
+	case status == 400:
+		return "BadRequestError"
+	case status == 401:
+		return "AuthenticationError"
+	case status == 403:
+		return "PermissionDeniedError"
+	case status == 404:
+		return "NotFoundError"
+	case status == 409:
+		return "ConflictError"
+	case status == 422:
+		return "UnprocessableEntityError"
+	case status == 429:
+		return "RateLimitError"
+	case status >= 500:
+		return "InternalServerError"
+	default:
+		return "APIError"
+	}
 }

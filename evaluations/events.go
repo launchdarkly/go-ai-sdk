@@ -268,7 +268,12 @@ func timestamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 func usageWire(u map[string]any) map[string]any {
 	n := handlerkit.ParseUsage(u)
-	return map[string]any{"inputTokens": n.Input, "outputTokens": n.Output}
+	wire := map[string]any{"inputTokens": n.Input, "outputTokens": n.Output}
+	if d := n.InputDetails; d != nil {
+		wire["cacheReadInputTokens"] = d.CacheRead
+		wire["cacheCreationInputTokens"] = d.CacheCreation
+	}
+	return wire
 }
 
 // emitter tracks result events on the SDK client and flushes every bound
