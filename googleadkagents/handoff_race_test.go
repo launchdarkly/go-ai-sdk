@@ -2,6 +2,7 @@ package googleadkagents
 
 import (
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -9,8 +10,11 @@ import (
 
 // Two transfer calls in one model turn run on separate goroutines. They must
 // not race on the handoff target, and the winner must not depend on which
-// goroutine finishes last: the target listed first among the node's edges wins.
-func TestTwoTransfersInOneTurnPickFirstEdgeWithoutRace(t *testing.T) {
+// goroutine finishes first: the transfer call that comes first in the model's
+// response wins. Here the response asks for c before b, and c's goroutine is
+// held back so b finishes first.
+func TestTwoTransfersInOneTurnFirstCallInResponseWins(t *testing.T) {
+	t.Cleanup(func() { beforeHandoff = nil })
 	twoTransfers := func() *model.LLMResponse {
 		call := func(name string) *genai.Part {
 			return &genai.Part{FunctionCall: &genai.FunctionCall{Name: name, Args: map[string]any{}}}
@@ -18,6 +22,13 @@ func TestTwoTransfersInOneTurnPickFirstEdgeWithoutRace(t *testing.T) {
 		return &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{call("transfer_to_c"), call("transfer_to_b")}}}
 	}
 	for i := 0; i < 20; i++ {
+		// Alternate which goroutine is held back; the winner must not change.
+		held := []string{"c", "b"}[i%2]
+		beforeHandoff = func(target string) {
+			if target == held {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
 		m := newFakeModel("gemini-2.0-flash",
 			twoTransfers(),
 			textResponse("handing off", 1, 1),
@@ -39,8 +50,8 @@ func TestTwoTransfersInOneTurnPickFirstEdgeWithoutRace(t *testing.T) {
 			k, _ := ev.data["nodeKey"].(string)
 			visited = append(visited, k)
 		}
-		if len(visited) != 2 || visited[0] != "a" || visited[1] != "b" {
-			t.Fatalf("run %d: path = %v, want [a b] (first edge wins)", i, visited)
+		if len(visited) != 2 || visited[0] != "a" || visited[1] != "c" {
+			t.Fatalf("run %d: path = %v, want [a c] (first call in the response wins)", i, visited)
 		}
 	}
 }

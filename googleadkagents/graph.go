@@ -258,12 +258,8 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 
 	edges := g.def.EdgesFrom(node.Key)
 	nodeTools := buildTools(cfg, handlers)
-	ho.rank = make(map[string]int, len(edges))
-	for i, e := range edges {
+	for _, e := range edges {
 		targetKey := e.TargetKey
-		if _, dup := ho.rank[targetKey]; !dup {
-			ho.rank[targetKey] = i
-		}
 		desc, _ := e.Handoff["description"].(string)
 		if desc == "" {
 			targetNode := g.def.GetNode(targetKey)
@@ -313,9 +309,12 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 	}
 
 	adkPlugin, err := plugin.New(plugin.Config{
-		Name:                 "launchdarkly",
-		BeforeModelCallback:  tp.beforeModel,
-		AfterModelCallback:   tp.afterModel,
+		Name:                "launchdarkly",
+		BeforeModelCallback: tp.beforeModel,
+		AfterModelCallback: func(c agent.Context, resp *model.LLMResponse, respErr error) (*model.LLMResponse, error) {
+			ho.observe(resp)
+			return tp.afterModel(c, resp, respErr)
+		},
 		OnModelErrorCallback: tp.onModelError,
 		BeforeToolCallback:   tp.beforeTool,
 		AfterToolCallback:    tp.afterTool,
@@ -389,20 +388,42 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 }
 
 // handoff records the transfer a node's turn asked for. ADK runs the tool calls
-// of one model turn on separate goroutines, so every access goes through mu,
-// and when several transfers are requested the target listed first among the
-// node's edges wins, whichever goroutine ran last.
+// of one model turn on separate goroutines, so every access goes through mu.
+// The first transfer wins: the earliest model turn, and within a turn the call
+// that comes first in the model's response, whichever goroutine finishes first.
 type handoff struct {
 	mu     sync.Mutex
-	rank   map[string]int // edge order of each target; set before the run starts
+	turn   int            // model turns seen so far
+	pos    map[string]int // position of each function call in the current turn's response, by tool name
 	target string
+	at     [2]int // turn and position of the call that set target
 }
 
-func (h *handoff) set(target string) {
+// observe records where each function call sits in a finished model response.
+// It runs before ADK starts that response's tool calls.
+func (h *handoff) observe(resp *model.LLMResponse) {
+	if resp == nil || resp.Partial || resp.Content == nil {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.target == "" || h.rank[target] < h.rank[h.target] {
-		h.target = target
+	h.turn++
+	h.pos = map[string]int{}
+	for i, part := range resp.Content.Parts {
+		if part != nil && part.FunctionCall != nil {
+			if _, dup := h.pos[part.FunctionCall.Name]; !dup {
+				h.pos[part.FunctionCall.Name] = i
+			}
+		}
+	}
+}
+
+func (h *handoff) set(target, tool string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at := [2]int{h.turn, h.pos[tool]}
+	if h.target == "" || at[0] < h.at[0] || (at[0] == h.at[0] && at[1] < h.at[1]) {
+		h.target, h.at = target, at
 	}
 }
 
@@ -412,10 +433,17 @@ func (h *handoff) get() string {
 	return h.target
 }
 
+// beforeHandoff is a test seam that runs before a transfer call records its
+// target, so a test can make one concurrent call finish before another.
+var beforeHandoff func(target string)
+
 // makeTransferTool creates a transfer_to_<target> function tool for graph edges.
 func makeTransferTool(targetKey string, ho *handoff, description string) tool.Tool {
 	wrapper := func(ctx agent.Context, args map[string]any) (map[string]any, error) {
-		ho.set(targetKey)
+		if beforeHandoff != nil {
+			beforeHandoff(targetKey)
+		}
+		ho.set(targetKey, "transfer_to_"+sanitizeName(targetKey))
 		return map[string]any{
 			"transferred": targetKey,
 			"message":     "Handoff to " + targetKey + " recorded. " + targetKey + " takes over when your turn ends. Finish your own part, then end your turn. Do not answer for " + targetKey + ".",
