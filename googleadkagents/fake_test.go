@@ -31,6 +31,7 @@ type fakeModel struct {
 	mu        sync.Mutex
 	responses []*model.LLMResponse
 	callIndex int
+	requests  []*model.LLMRequest
 }
 
 func newFakeModel(name string, responses ...*model.LLMResponse) *fakeModel {
@@ -45,6 +46,7 @@ func (m *fakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, 
 		m.mu.Lock()
 		idx := m.callIndex
 		m.callIndex++
+		m.requests = append(m.requests, req)
 		m.mu.Unlock()
 
 		if idx >= len(m.responses) {
