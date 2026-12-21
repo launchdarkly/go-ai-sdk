@@ -95,7 +95,7 @@ type Runner interface {
 
 // Options configure NewHandler and the convenience wrappers.
 type Options struct {
-	// APIKey is a Gemini API key. Ignored when Model is set or UseVertexAI is true.
+	// APIKey is a Gemini API key. Unused when Model is set; an error with UseVertexAI (ErrVertexAPIKey).
 	APIKey string
 	// UseVertexAI enables Vertex AI instead of the Developer API.
 	UseVertexAI bool

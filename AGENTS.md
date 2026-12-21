@@ -75,7 +75,9 @@ A `*aiserver.NativeTool{ToolName}` value in `ToolHandlers` marks a provider
 built-in instead of a local function. After the core wraps it, the handler
 detects it with a type switch (`case *aiserver.NativeTool`), wires the
 provider's built-in named `ToolName`, and calls `handlerkit.TrackNativeTool` when the model uses
-it so `$ld:ai:tool_call` is sent with the LaunchDarkly tool key. This replaces
+it so `$ld:ai:tool_call` is sent with the LaunchDarkly tool key; the table below says when each provider does that.
+In `googleadkagents` the four built-ins run inside the model, so in a normal run they fire no tool callback and send no
+`$ld:ai:tool_call`. This replaces
 the JS `NATIVE_TOOL_KEY` symbol.
 
 Built-ins per provider (only the agent handlers wire `NativeTool`; every
@@ -86,7 +88,7 @@ Built-ins per provider (only the agent handlers wire `NativeTool`; every
 |---|---|---|---|
 | Anthropic | `claudeagents` (`builtins.go`, `handler.go` `serverTool`, `hosttools.go`) | `ClaudeWebSearch` (`WebSearch`) → `web_search_20250305`; `ClaudeWebFetch` (`WebFetch`) → `web_fetch_20250910` server tools. `ClaudeBash`, `ClaudeRead`, `ClaudeEdit`, `ClaudeWrite`, `ClaudeGlob`, `ClaudeGrep`, `ClaudeTodoWrite`, `ClaudeNotebookEdit` → function tools under the Claude Code name and schema, executed on the host; file tools confined to `Options.WorkDir` (`os.Root`), Bash not sandboxed. `handlerkit.TrackNativeTool` fires per call. | Any other `ToolName`: the config fails with `ErrUnsupportedNativeTool` |
 | OpenAI | `openaiagents` (`runner.go` `newAgent`, `openaiwire.HostedTool`) | No exported sentinels: `&aiserver.NativeTool{ToolName: "web_search"}` (or any hosted Responses tool type, e.g. `file_search`, `code_interpreter`) becomes a hosted tool `{"type": ToolName, ...customParameters}`. `handlerkit.TrackNativeTool` fires on the matching `<type>_call` output item. | — (the type is passed through; the API rejects unknown types) |
-| Google ADK | `googleadkagents` (nested module, `handler.go` `buildTools`, `telemetry.go`) | `&aiserver.NativeTool{ToolName: "google_search"}` → `geminitool.GoogleSearch{}`; `google_maps` → `GoogleMaps{}`; `url_context` → `UrlContext{}`; `enterprise_web_search` → `EnterpriseWebSearch{}`. `handlerkit.TrackNativeTool` fires via the `BeforeToolCallback`. Tool spans keyed by `FunctionCallID`. | Unknown `ToolName`: skipped with one `sync.Once` log warning |
+| Google ADK | `googleadkagents` (nested module, `handler.go` `buildTools`, `telemetry.go`) | `&aiserver.NativeTool{ToolName: "google_search"}` → `geminitool.GoogleSearch{}`; `google_maps` → `GoogleMaps{}`; `url_context` → `UrlContext{}`; `enterprise_web_search` → `EnterpriseWebSearch{}`. These four are model-side built-ins: they run inside the model, so no tool callback fires and no `$ld:ai:tool_call` is sent for them. The plugin does send it for any tool that comes through ADK's function-call path under a registered `NativeTool`'s name or key. In a normal run none of the four goes through that path; if a model calls one as a function anyway, ADK answers with a tool-not-found error but the callback still fires, so the event is sent. Tool spans keyed by `FunctionCallID`. | Unknown `ToolName`: skipped with one `sync.Once` log warning |
 | Bedrock | `bedrockagents` | none | `NativeTool` is not wired |
 | LangChain | `langchainmessages`, `langchainagents` (`ToLangGraph`) | none | `NativeTool` is not wired: the messages handler and the `langchainagents` agent handler drop it silently; a `ToLangGraph` node skips it with one `WARN` per tool key per process |
 
@@ -234,8 +236,9 @@ provider's Tier 1 packages, their `internal/*wire` helper and `llms`.
 
 - **A `NativeTool` on a messages handler, the `langchainagents` agent handler or Bedrock is dropped silently; on a
   LangChain `ToLangGraph` node it is skipped with one `WARN` per tool key per
-  process.** Only `claudeagents` and `openaiagents` wire built-ins; elsewhere
-  the tool is just not offered.
+  process.** Only `claudeagents`, `openaiagents` and `googleadkagents` wire built-ins; elsewhere
+  the tool is just not offered. In `googleadkagents` the four built-ins run inside the model, so in a normal run they send no
+  `$ld:ai:tool_call`; `claudeagents` and `openaiagents` send it as their rows describe.
 - **Tool keys must match the variation's `tools` map exactly.** A handler
   under a differently-cased key is never offered to the model.
 - **Prompt, completion and tool content is on spans by default**. Set the handler's `CaptureContent: aiserver.CaptureOff`, or `aiserver.Configure` before the first call, to keep it off spans. Model, usage and status are written either way.
