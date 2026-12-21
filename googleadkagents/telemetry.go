@@ -179,7 +179,8 @@ func spanUsageFromResponse(resp *model.LLMResponse) (kitbase.SpanUsage, string) 
 	var u kitbase.SpanUsage
 	if m := resp.UsageMetadata; m != nil {
 		u.Input = float64(m.PromptTokenCount)
-		u.Output = float64(m.CandidatesTokenCount)
+		// Thinking tokens are billed as output.
+		u.Output = float64(m.CandidatesTokenCount) + float64(m.ThoughtsTokenCount)
 	}
 	return u, mapFinishReason(resp.FinishReason)
 }

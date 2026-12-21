@@ -875,7 +875,8 @@ func eventUsage(ev *session.Event) usageCounts {
 		return usageCounts{}
 	}
 	input := int(um.PromptTokenCount)
-	output := int(um.CandidatesTokenCount)
+	// Thinking tokens are billed as output.
+	output := int(um.CandidatesTokenCount) + int(um.ThoughtsTokenCount)
 	total := int(um.TotalTokenCount)
 	if total == 0 && (input > 0 || output > 0) {
 		total = input + output
