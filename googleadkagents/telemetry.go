@@ -1,7 +1,6 @@
 package googleadkagents
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 
@@ -52,7 +51,7 @@ func (tp *telemetryPlugin) beforeModel(_ agent.Context, _ *model.LLMRequest) (*m
 	return nil, nil
 }
 
-func (tp *telemetryPlugin) afterModel(_ agent.Context, resp *model.LLMResponse, respErr error) (*model.LLMResponse, error) {
+func (tp *telemetryPlugin) afterModel(actx agent.Context, resp *model.LLMResponse, respErr error) (*model.LLMResponse, error) {
 	if tp.span == nil {
 		return resp, nil
 	}
@@ -76,7 +75,7 @@ func (tp *telemetryPlugin) afterModel(_ agent.Context, resp *model.LLMResponse, 
 	// ErrorCode events are model failures: fail the chat span so the
 	// invoke_agent span is not left OK when the run errors out.
 	if resp != nil && resp.ErrorCode != "" {
-		tp.span.FailChat(chat, fmt.Errorf("model error: %s: %s", resp.ErrorCode, resp.ErrorMessage))
+		tp.span.FailChat(chat, modelResponseError(resp, ctxAborted(actx)))
 		return resp, nil
 	}
 	u, reason := spanUsageFromResponse(resp)

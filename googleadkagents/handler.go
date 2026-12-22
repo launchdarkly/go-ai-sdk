@@ -325,7 +325,7 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 
 		// ErrorCode events are failures, not empty successes.
 		if ev.LLMResponse.ErrorCode != "" {
-			runErr = fmt.Errorf("googleadkagents: model error: %s: %s", ev.LLMResponse.ErrorCode, ev.LLMResponse.ErrorMessage)
+			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(span.Context()))
 			span.Fail(runErr)
 			return "", usage, false, runErr
 		}

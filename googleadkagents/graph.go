@@ -363,7 +363,7 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		}
 		// ErrorCode events are failures.
 		if ev.LLMResponse.ErrorCode != "" {
-			runErr = fmt.Errorf("googleadkagents: model error: %s: %s", ev.LLMResponse.ErrorCode, ev.LLMResponse.ErrorMessage)
+			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(ctx))
 			span.Fail(runErr)
 			return "", usage, runErr
 		}
