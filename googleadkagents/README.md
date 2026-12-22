@@ -8,6 +8,9 @@ agent loop; the handler adds no second tool loop.
 
 ## Install
 
+> **Not released yet.** This module has no published version. It comes in a follow-up release
+> after the root module release, so `go get` does not work yet (see Release order below).
+
 ```sh
 go get github.com/launchdarkly/go-ai-sdk/googleadkagents
 ```

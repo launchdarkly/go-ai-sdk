@@ -40,7 +40,8 @@ and span helpers), so it needs a root release that contains them.
 
 ## Release steps
 
-Release-please manages the `googleadkagents/vX.Y.Z` tag prefix, after the root release.
+This module is not released yet and is not part of the release-please setup. It is released in a
+follow-up after the root release, which adds it to release-please.
 Consumers' `go.mod` files ignore `replace` directives from dependencies, so before
 tagging a `googleadkagents/vX.Y.Z` release:
 
