@@ -370,6 +370,12 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		// ErrorCode events are failures.
 		if ev.LLMResponse.ErrorCode != "" {
 			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(ctx))
+			if !ev.LLMResponse.Partial {
+				// The failed chat span carries no usage, so hand the error
+				// event's tokens to the run for the node span and tracking.
+				u, _ := spanUsageFromResponse(&ev.LLMResponse)
+				span.AddUsage(kitbase.Partial(u))
+			}
 			span.Fail(runErr)
 			return "", usage, runErr
 		}

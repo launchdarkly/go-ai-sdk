@@ -334,6 +334,12 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		// ErrorCode events are failures, not empty successes.
 		if ev.LLMResponse.ErrorCode != "" {
 			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(span.Context()))
+			if !ev.LLMResponse.Partial {
+				// The failed chat span carries no usage, so hand the error
+				// event's tokens to the run for the root span and tracking.
+				u, _ := spanUsageFromResponse(&ev.LLMResponse)
+				span.AddUsage(kitbase.Partial(u))
+			}
 			span.Fail(runErr)
 			return "", usage, false, runErr
 		}
