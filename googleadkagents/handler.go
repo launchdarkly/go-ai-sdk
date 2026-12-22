@@ -323,6 +323,14 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 			continue
 		}
 
+		// Only accumulate usage from non-partial events; partials carry
+		// incomplete counts that the final event supersedes. This runs before
+		// the ErrorCode check so a failing event's own tokens are counted.
+		if !ev.LLMResponse.Partial {
+			um := eventUsage(ev)
+			usage.add(um)
+		}
+
 		// ErrorCode events are failures, not empty successes.
 		if ev.LLMResponse.ErrorCode != "" {
 			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(span.Context()))
@@ -331,13 +339,6 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 		}
 
 		text := eventText(ev)
-
-		// Only accumulate usage from non-partial events; partials carry
-		// incomplete counts that the final event supersedes.
-		if !ev.LLMResponse.Partial {
-			um := eventUsage(ev)
-			usage.add(um)
-		}
 
 		if ev.LLMResponse.Partial {
 			if text != "" && onText != nil {

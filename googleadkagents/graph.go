@@ -361,16 +361,17 @@ func (g *NativeGraph) runNode(ctx context.Context, node *aiserver.GraphNode, inp
 		if ev == nil {
 			continue
 		}
+		// Only accumulate usage from non-partial events, before the ErrorCode
+		// check so a failing event's own tokens are counted.
+		if !ev.LLMResponse.Partial {
+			um := eventUsage(ev)
+			usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
+		}
 		// ErrorCode events are failures.
 		if ev.LLMResponse.ErrorCode != "" {
 			runErr = modelResponseError(&ev.LLMResponse, ctxAborted(ctx))
 			span.Fail(runErr)
 			return "", usage, runErr
-		}
-		// Only accumulate usage from non-partial events.
-		if !ev.LLMResponse.Partial {
-			um := eventUsage(ev)
-			usage.add(usageCounts{input: um.input, output: um.output, total: um.total})
 		}
 		if !ev.LLMResponse.Partial && isFinal(ev) {
 			text := eventText(ev)
