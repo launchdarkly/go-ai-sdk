@@ -3,9 +3,12 @@ package langchainagents
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -150,7 +156,7 @@ func TestToLangGraphTopology(t *testing.T) {
 	var calls []string
 	r := newRun(def, NativeGraphOptions{ToolHandlers: handlersFor(&calls)})
 	names := func(key string) []string {
-		defs, _ := r.tools(def.GetNode(key), r.g.opts.ToolHandlers, nil)
+		defs, _, _, _ := r.tools(def.GetNode(key), r.g.opts.ToolHandlers, nil)
 		var out []string
 		for _, d := range defs {
 			out = append(out, d.Function.Name)
@@ -163,7 +169,7 @@ func TestToLangGraphTopology(t *testing.T) {
 	if got := names("billing"); !reflect.DeepEqual(got, []string{"refund"}) {
 		t.Errorf("terminal tools = %v", got)
 	}
-	defs, _ := r.tools(def.GetNode("triage"), nil, nil)
+	defs, _, _, _ := r.tools(def.GetNode("triage"), nil, nil)
 	if len(defs) != 1 || !strings.Contains(defs[0].Function.Description, "billing") || !strings.Contains(defs[0].Function.Description, "billing questions") {
 		t.Errorf("handoff tool = %+v", defs)
 	}
@@ -182,7 +188,7 @@ func TestToLangGraphTwoHandoffs(t *testing.T) {
 	def := resolve("g")
 	var calls []string
 	r := newRun(def, NativeGraphOptions{ToolHandlers: handlersFor(&calls)})
-	defs, _ := r.tools(def.GetNode("hub"), r.g.opts.ToolHandlers, nil)
+	defs, _, _, _ := r.tools(def.GetNode("hub"), r.g.opts.ToolHandlers, nil)
 	var names []string
 	for _, d := range defs {
 		names = append(names, d.Function.Name)
@@ -274,7 +280,7 @@ func TestToLangGraphExecutors(t *testing.T) {
 	native := &aiserver.NativeTool{ToolName: "web_search"}
 	r := newRun(def, NativeGraphOptions{Context: user})
 	handlers := handlerkit.WrapToolHandlers(map[string]aiserver.ToolHandler{"lookup": native}, user, handlerkit.NodeTrackData(def.GetNode("triage"), "g", "run"))
-	defs, exec := r.tools(def.GetNode("triage"), handlers, nil)
+	defs, exec, _, _ := r.tools(def.GetNode("triage"), handlers, nil)
 	if len(defs) != 1 || defs[0].Function.Name != "transfer_to_billing" {
 		t.Fatalf("defs = %+v", defs)
 	}
@@ -410,6 +416,93 @@ func TestToLangGraphRun(t *testing.T) {
 }
 
 // failure path, and no tracking without a context.
+func TestToLangGraphNovaHandoffsTakeAliasPriority(t *testing.T) {
+	for _, tc := range []struct{ target, tool, handoff string }{
+		{"butler", "transfer_to_butler", "transfer_to_butler"},
+		{"a-b", "transfer_to_a_b", "transfer_to_a_b"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			installClient(t, &fakeLD{variations: map[string]map[string]any{
+				"g":       graphFlag("router", map[string][]any{"router": {edge(tc.target)}}),
+				"router":  node("Route", "router-model", tc.tool),
+				tc.target: node("Answer", "leaf-model"),
+			}})
+			type request struct {
+				ToolConfig struct {
+					Tools []struct{ ToolSpec struct{ Name string } }
+				}
+				Messages []struct {
+					Content []struct{ ToolUse struct{ Name string } }
+				}
+			}
+			var mu sync.Mutex
+			var requests []request
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body request
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("read request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				requests = append(requests, body)
+				if len(requests) > 2 {
+					t.Error("unexpected third router request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				name := tc.tool + "_2"
+				if len(requests) == 2 {
+					name = tc.handoff
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"call%d","name":%q,"input":{}}}]}},"stopReason":"tool_use","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`, len(requests), name)
+			}))
+			defer server.Close()
+			client := bedrockruntime.New(bedrockruntime.Options{
+				Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+				BaseEndpoint: aws.String(server.URL),
+			})
+			router := must(llms.NewBedrock(llms.BedrockOptions{Client: client, Model: "us.amazon.nova-pro-v1:0"}))
+			leaf := &fakeModel{turns: []scripted{textTurn("answered", 1, 1)}}
+			calls := 0
+			graph := must(ToLangGraph(resolve("g"), &NativeGraphOptions{
+				ModelFactory: func(n *aiserver.GraphNode) (llms.Model, error) {
+					if n.Key == "router" {
+						return router, nil
+					}
+					return leaf, nil
+				},
+				ToolHandlers: map[string]aiserver.ToolHandler{tc.tool: fn(func(map[string]any) (any, error) {
+					calls++
+					return "found", nil
+				})},
+			}))
+			result, err := graph.Invoke(bg, "hello")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if result.Response != "answered" || calls != 1 || len(requests) != 2 {
+				t.Fatalf("response = %q, tool calls = %d, model requests = %d", result.Response, calls, len(requests))
+			}
+			specs := requests[0].ToolConfig.Tools
+			if len(specs) != 2 || specs[0].ToolSpec.Name != tc.tool+"_2" || specs[1].ToolSpec.Name != tc.handoff {
+				t.Errorf("offered specs = %+v", specs)
+			}
+			if got := requests[1].Messages[1].Content[0].ToolUse.Name; got != tc.tool+"_2" {
+				t.Errorf("tool history on the wire = %q, want %q", got, tc.tool+"_2")
+			}
+			if got := turns(leaf.call(0).msgs); !slices.Contains(got, turn{ai, "[Tool call] " + tc.tool + " {}"}) ||
+				!slices.Contains(got, turn{ai, "[Tool call] " + handoffToolName(tc.target) + " {}"}) {
+				t.Errorf("leaf input = %v", got)
+			}
+		})
+	}
+}
+
 func TestToLangGraphFailureAndNoContext(t *testing.T) {
 	ld := twoNode()
 	exp := installClient(t, ld)

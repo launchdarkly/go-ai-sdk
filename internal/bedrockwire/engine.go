@@ -203,7 +203,7 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 		} else {
 			applyConverseOptions(in, callerOptions())
 		}
-		toolKeys := AliasNovaTools(in)
+		toolKeys := AliasNovaTools(in, HandoffTools{})
 		chat := r.StartChat(id)
 		res, stopped, terr := e.turn(r.Context(), in, onText)
 		usage.add(res.usage)

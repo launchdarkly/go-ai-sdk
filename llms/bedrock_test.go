@@ -1,6 +1,8 @@
 package llms
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -8,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 )
 
@@ -124,6 +127,44 @@ func TestBedrockNovaAliasesToolsAndHistory(t *testing.T) {
 				t.Errorf("response tool name = %q, want original key", got)
 			}
 		})
+	}
+}
+
+func TestBedrockNovaStreamRestoresOriginalToolName(t *testing.T) {
+	var body bytes.Buffer
+	encoder := eventstream.NewEncoder()
+	for _, event := range [][2]string{
+		{"messageStart", `{"role":"assistant"}`},
+		{"contentBlockStart", `{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call","name":"get_slots"}}}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{}"}}}`},
+		{"contentBlockStop", `{"contentBlockIndex":0}`},
+		{"messageStop", `{"stopReason":"tool_use"}`},
+	} {
+		if err := encoder.Encode(&body, eventstream.Message{
+			Headers: eventstream.Headers{
+				{Name: ":message-type", Value: eventstream.StringValue("event")},
+				{Name: ":event-type", Value: eventstream.StringValue(event[0])},
+				{Name: ":content-type", Value: eventstream.StringValue("application/json")},
+			},
+			Payload: []byte(event[1]),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, url := newFake(t, "application/vnd.amazon.eventstream", body.String())
+	resp, err := newTestBedrock(t, url, "us.amazon.nova-pro-v1:0").GenerateContent(bg,
+		[]MessageContent{textParts(ChatMessageTypeHuman, "find slots")},
+		WithTools([]Tool{{Type: "function", Function: &FunctionDefinition{Name: "get-slots"}}}),
+		WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := f.bodies[0]["toolConfig"].(map[string]any)["tools"].([]any)[0].(map[string]any)["toolSpec"].(map[string]any)
+	if !strings.HasSuffix(f.paths[0], "/converse-stream") || spec["name"] != "get_slots" {
+		t.Errorf("path = %q, tool spec = %v", f.paths[0], spec)
+	}
+	if got := resp.Choices[0].ToolCalls[0].FunctionCall.Name; got != "get-slots" {
+		t.Errorf("response tool name = %q, want original key", got)
 	}
 }
 

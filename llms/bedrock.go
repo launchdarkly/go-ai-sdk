@@ -58,7 +58,7 @@ func (m *Bedrock) GenerateContent(ctx context.Context, messages []MessageContent
 	if err != nil {
 		return nil, err
 	}
-	toolKeys := bedrockwire.AliasNovaTools(in)
+	toolKeys := bedrockwire.AliasNovaTools(in, bedrockwire.HandoffToolsFromContext(ctx))
 	if o.StreamingFunc == nil {
 		out, err := m.client.Converse(ctx, in)
 		if err != nil {

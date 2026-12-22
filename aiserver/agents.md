@@ -287,6 +287,7 @@ reuse an LD client you already built.
   span ends ERROR and the panic continues.
 - **Tool keys are the contract.** The model sees the `tools` map key from the
   variation; a `ToolHandlers` key that differs by case is silently not offered.
+  On Bedrock Nova, the model sees an underscore alias for incompatible names; dispatch and telemetry keep the original key.
 - **Context is explicit.** Spans and conversation ids follow the `ctx` you
   pass. Starting a stream with `context.Background()` detaches it from your
   request span.
