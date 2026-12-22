@@ -203,6 +203,7 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 		} else {
 			applyConverseOptions(in, callerOptions())
 		}
+		toolKeys := AliasNovaTools(in, HandoffTools{})
 		chat := r.StartChat(id)
 		res, stopped, terr := e.turn(r.Context(), in, onText)
 		usage.add(res.usage)
@@ -218,6 +219,7 @@ func (e *Engine) run(ctx context.Context, req aiserver.HandlerRequest, onText fu
 			return "", usage, false, terr
 		}
 		r.EndChat(chat, id, spanUsage(res.usage), finishReason(res.stop))
+		res.msg = RenameToolUses(res.msg, toolKeys)
 
 		last.Reset()
 		var results []types.ContentBlock

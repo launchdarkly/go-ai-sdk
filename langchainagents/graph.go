@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/launchdarkly/go-ai-sdk/aiserver"
+	"github.com/launchdarkly/go-ai-sdk/internal/bedrockwire"
 	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
 	"github.com/launchdarkly/go-ai-sdk/internal/handlerkit"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
@@ -321,7 +322,15 @@ func (r *graphRun) nodeFunc(n *aiserver.GraphNode) func(context.Context, any) (a
 			trackNodeUsage(r.userCtx, td, a.usage)
 		}
 		r.handoff(n, "$ld:ai:graph:handoff_success")
-		update := map[string]any{messagesKey: res.messages[len(in):]}
+		added := res.messages[len(in):]
+		for _, msg := range added {
+			for i, part := range msg.Parts {
+				if tc, ok := part.(llms.ToolCall); ok {
+					msg.Parts[i] = configuredToolCall(tc, a.toolKeys)
+				}
+			}
+		}
+		update := map[string]any{messagesKey: added}
 		if res.next != "" {
 			return &stategraph.Command{Update: update, Goto: res.next}, nil
 		}
@@ -362,17 +371,18 @@ func (r *graphRun) agent(ctx context.Context, n *aiserver.GraphNode, cfg aiserve
 	if r.tracking {
 		handlers = handlerkit.WrapToolHandlers(handlers, r.userCtx, td)
 	}
-	tools, exec := r.tools(n, handlers, span)
+	tools, exec, handoffs, toolKeys := r.tools(n, handlers, span)
 	return &reactAgent{
 		model: model, tools: tools, exec: exec, system: system, run: span,
 		opts: langchainwire.ModelCallOptions(cfg), modelName: cfg.Model.Name,
+		handoffs: handoffs, toolKeys: toolKeys,
 	}, nil
 }
 
 // tools lists n's tool definitions — config tools that have a ToolFunc, then
 // one transfer_to_<target> tool per outgoing edge — and the executor for them.
 // A NativeTool is skipped: this runner has no provider built-ins to wire.
-func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.ToolHandler, span kitbase.Run) ([]llms.Tool, toolExec) {
+func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.ToolHandler, span kitbase.Run) ([]llms.Tool, toolExec, bedrockwire.HandoffTools, map[string]string) {
 	var defs []llms.Tool
 	fns := map[string]aiserver.ToolFunc{}
 	keys := make([]string, 0, len(n.Config.Tools))
@@ -394,7 +404,8 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 		defs = append(defs, langchainwire.FunctionTool(k, t.Description, t.Parameters))
 	}
 	handoffs := map[string]string{} // tool name → target node key
-	for _, e := range r.g.def.EdgesFrom(n.Key) {
+	edges := r.g.def.EdgesFrom(n.Key)
+	for _, e := range edges {
 		name := handoffToolName(e.TargetKey)
 		desc := "Transfer control to the " + e.TargetKey + " agent."
 		if d, _ := e.Handoff["description"].(string); d != "" {
@@ -403,6 +414,22 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 		handoffs[name] = e.TargetKey
 		defs = append(defs, langchainwire.FunctionTool(name, desc,
 			map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}))
+	}
+	metadata := bedrockwire.HandoffTools{Count: len(edges)}
+	toolKeys := map[string]string{}
+	for i, def := range defs[:len(defs)-len(edges)] {
+		name := def.Function.Name
+		if _, collides := handoffs[name]; !collides {
+			continue
+		}
+		id := "\x00" + name
+		for fns[id] != nil {
+			id = "\x00" + id
+		}
+		if metadata.RegularIDs == nil {
+			metadata.RegularIDs = make(map[int]string)
+		}
+		metadata.RegularIDs[i], toolKeys[id] = id, name
 	}
 
 	chosen := "" // the first handoff in this node run wins
@@ -419,10 +446,21 @@ func (r *graphRun) tools(n *aiserver.GraphNode, handlers map[string]aiserver.Too
 			chosen = target // the handoff is tracked once the target has run
 			return langchainwire.ToolResponse(tc, "Handed off to "+target+"."), handoffCommand(target), nil
 		}
-		m, err := langchainwire.RunTool(ctx, span, fns, tc)
+		m, err := langchainwire.RunTool(ctx, span, fns, configuredToolCall(tc, toolKeys))
 		return m, nil, err
 	}
-	return defs, exec
+	return defs, exec, metadata, toolKeys
+}
+
+func configuredToolCall(tc llms.ToolCall, toolKeys map[string]string) llms.ToolCall {
+	if tc.FunctionCall != nil {
+		if key, ok := toolKeys[tc.FunctionCall.Name]; ok {
+			fc := *tc.FunctionCall
+			fc.Name = key
+			tc.FunctionCall = &fc
+		}
+	}
+	return tc
 }
 
 // nativeWarned holds the tool keys already warned about, once per process.

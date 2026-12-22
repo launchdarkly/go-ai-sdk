@@ -776,6 +776,49 @@ func TestInjectedClientAuthoritative(t *testing.T) {
 
 // ConverseStream deltas, metadata usage, tool loop across
 // streaming turns, abandonment.
+func TestNovaStreamKeepsLibraryToolKey(t *testing.T) {
+	toolTurn := frames(t, messageStart,
+		[2]string{"contentBlockStart", `{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t1","name":"get_slots"}}}`},
+		[2]string{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{}"}}}`},
+		blockStop(0), messageStop("tool_use"), metadata(1, 1, 0, 0))
+	h, f, exp := setup(t, Options{ModelOptions: func(aiserver.AiConfig) *bedrockruntime.ConverseInput {
+		return &bedrockruntime.ConverseInput{ToolConfig: &types.ToolConfiguration{ToolChoice: &types.ToolChoiceMemberTool{
+			Value: types.SpecificToolChoice{Name: aws.String("get-slots")},
+		}}}
+	}}, toolTurn, streamText(t, []string{"available"}, 1, 1))
+	c := cfg(func(c *aiserver.AiConfig) {
+		c.Model = aiserver.Model{Name: "amazon.nova-pro-v1:0", Region: "us"}
+		c.Tools = map[string]aiserver.Tool{"get-slots": {Type: "function"}}
+	})
+	calls := 0
+	tools := map[string]aiserver.ToolHandler{"get-slots": aiserver.ToolFunc(func(context.Context, map[string]any) (any, error) {
+		calls++
+		return "available", nil
+	})}
+	for _, err := range h.Stream(bg, aiserver.HandlerRequest{Config: c, UserInput: "q", ToolHandlers: tools}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := f.reqs()
+	if calls != 1 || len(r) != 2 {
+		t.Fatalf("tool calls = %d, requests = %d", calls, len(r))
+	}
+	toolConfig := r[0].body["toolConfig"].(map[string]any)
+	spec := toolConfig["tools"].([]any)[0].(map[string]any)["toolSpec"].(map[string]any)
+	choice := toolConfig["toolChoice"].(map[string]any)["tool"].(map[string]any)
+	if spec["name"] != "get_slots" || choice["name"] != "get_slots" {
+		t.Errorf("tool config = %v", toolConfig)
+	}
+	use := content(messages(r[1])[1])[0]["toolUse"].(map[string]any)
+	if use["name"] != "get_slots" || use["toolUseId"] != "t1" {
+		t.Errorf("tool history = %v", use)
+	}
+	if got := attrs(spanNamed(t, exp, "execute_tool get-slots"))["gen_ai.tool.name"]; got != "get-slots" {
+		t.Errorf("telemetry tool name = %q", got)
+	}
+}
+
 func TestStream(t *testing.T) {
 	toolTurn := frames(t, messageStart, textDelta(0, "Let me "), textDelta(0, "check. "), blockStop(0),
 		[2]string{"contentBlockStart", `{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"t1","name":"weather"}}}`},

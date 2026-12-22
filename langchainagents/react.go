@@ -10,6 +10,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/launchdarkly/go-ai-sdk/internal/bedrockwire"
 	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 	"github.com/launchdarkly/go-ai-sdk/internal/langchainwire"
 	"github.com/launchdarkly/go-ai-sdk/internal/stategraph"
@@ -110,6 +111,8 @@ type reactAgent struct {
 	system    string
 	opts      []llms.CallOption
 	modelName string
+	handoffs  bedrockwire.HandoffTools
+	toolKeys  map[string]string
 	// run receives chat and execute_tool spans (the handler); nil in a
 	// native graph node.
 	run kitbase.Run
@@ -171,6 +174,9 @@ func (a *reactAgent) agentStep(ctx context.Context, state any) (any, error) {
 	var chat trace.Span
 	if a.run != nil {
 		chat = a.run.StartChat(a.modelName)
+	}
+	if a.handoffs.Count > 0 {
+		ctx = bedrockwire.WithHandoffTools(ctx, a.handoffs)
 	}
 	resp, text, stopped, err := langchainwire.Turn(ctx, a.model, msgs, opts, a.onText)
 	if langchainwire.IsEmptyResponse(err) && len(msgs) > 0 && msgs[len(msgs)-1].Role == llms.ChatMessageTypeTool {
