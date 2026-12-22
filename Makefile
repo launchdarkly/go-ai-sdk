@@ -1,4 +1,4 @@
-.PHONY: test lint vet format format-check build examples vulncheck
+.PHONY: test lint vet format format-check build examples vulncheck test-nested
 
 # Run all tests with the race detector
 test:
@@ -25,6 +25,10 @@ vulncheck:
 # Build every package, including the examples
 build:
 	go build ./...
+
+# Test, vet and build the nested googleadkagents module
+test-nested:
+	cd googleadkagents && go vet ./... && go build ./... && go test -race ./...
 
 # Run an example scenario: make examples ARGS='agent <config-key> "What is a feature flag?"'
 examples:

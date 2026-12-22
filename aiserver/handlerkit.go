@@ -218,6 +218,9 @@ func (r *kitHandlerRun) EndChat(s trace.Span, responseModel string, u kitbase.Sp
 	r.end(s, nil)
 }
 
+// FailChat ends a chat span as ERROR with the error's type. Never tool_error.
+func (r *kitHandlerRun) FailChat(s trace.Span, err error) { r.end(s, err) }
+
 // StartTool opens an `execute_tool <name>` span, a sibling of the chat spans.
 func (r *kitHandlerRun) StartTool(name, callID string) trace.Span {
 	_, raw := r.tracer.Start(r.ctx, "execute_tool "+name)

@@ -1,6 +1,7 @@
 # Creates release PRs from conventional commits on main and, when a release PR is merged,
 # tags the release (vX.Y.Z). Go modules are published by tag, so there is no package upload;
 # the final step asks the Go module proxy to fetch the new version so it is available at once.
+# The nested module googleadkagents is not part of this release flow yet; it is released in a follow-up.
 name: release-please
 
 on:
@@ -34,5 +35,5 @@ jobs:
       - uses: ./.github/actions/ci
         with:
           vulncheck: 'false'
-      - name: Publish to the Go module proxy
+      - name: Publish root module to the Go module proxy
         run: curl -sSf "https://proxy.golang.org/github.com/launchdarkly/go-ai-sdk/@v/${{ needs.release-please.outputs.tag-name }}.info"

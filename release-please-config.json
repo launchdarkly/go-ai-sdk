@@ -19,7 +19,8 @@
         "openaimessages/handler.go"
       ],
       "exclude-paths": [
-        ".github"
+        ".github",
+        "googleadkagents"
       ],
       "initial-version": "0.1.0"
     }

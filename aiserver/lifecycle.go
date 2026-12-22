@@ -24,6 +24,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 
 	"github.com/launchdarkly/go-ai-sdk/internal/bridge"
+	"github.com/launchdarkly/go-ai-sdk/internal/kitbase"
 )
 
 const (
@@ -354,7 +355,7 @@ func setupTelemetry(ctx context.Context, sdkKey string, opts InitOptions) error 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(resource.NewWithAttributes(semconv.SchemaURL, attrs...)),
 		sdktrace.WithSpanProcessor(ConversationIDSpanProcessor{}), // must precede the exporter
-		sdktrace.WithBatcher(exp),
+		sdktrace.WithSpanProcessor(kitbase.NewScopeFilter(sdktrace.NewBatchSpanProcessor(exp))),
 	)
 	stateMu.Lock()
 	tracerProvider = tp
