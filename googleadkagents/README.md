@@ -256,7 +256,10 @@ definition with `ErrNilGraph`.
 ## Errors
 
 - A model error event from ADK fails the run (`googleadkagents: model error: <code>: <message>`)
-  and the `chat` span ends ERROR.
+  and the `chat` span ends ERROR. A model response is a cancellation, not a failure, when its code is exactly
+  `CANCELLED` or `canceled`, its message contains "abort" in any case, or the run was already aborted: the run
+  and the `chat` span then end as cancelled (`error.type` `cancelled`) and the returned error wraps
+  `context.Canceled`. If a failed run had already used tokens, `Invoke` returns that usage with the error.
 - `ErrNonGeminiNoModel`, `ErrVertexAPIKey`, `ErrVertexMissingProject`, `ErrNoRoot`, `ErrNilGraph` and
   `ErrGraphCycle` are exported sentinels; match them with `errors.Is`.
 
