@@ -168,7 +168,11 @@ type TrackData struct {
 	EnvironmentID  string `json:"environmentId,omitempty"`
 	ModelKey       string `json:"modelKey,omitempty"`
 	ModelVersion   *int   `json:"modelVersion,omitempty"`
-	extra          *extraTrackData
+	// ResolveSource is set only on a run tracked by ResolvedPrompt.Track:
+	// the prompt's Source, ResolvedSourceLinked or ResolvedSourceVariation.
+	// A Config run's events never carry it.
+	ResolveSource ResolvedSource `json:"resolveSource,omitempty"`
+	extra         *extraTrackData
 }
 
 // extraTrackData holds fields merged into every event's data and, for a
