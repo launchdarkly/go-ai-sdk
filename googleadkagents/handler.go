@@ -392,6 +392,10 @@ func (h *handler) run(ctx context.Context, req aiserver.HandlerRequest, onText f
 func (h *handler) invoke(ctx context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
 	output, usage, _, err := h.run(ctx, req, nil)
 	if err != nil {
+		// Report what the run had already spent along with the error.
+		if usage.input+usage.output > 0 {
+			return aiserver.HandlerResult{Usage: usage.raw()}, err
+		}
 		return aiserver.HandlerResult{}, err
 	}
 	return aiserver.HandlerResult{Output: output, Usage: usage.raw()}, nil
