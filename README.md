@@ -30,6 +30,9 @@ Requires Go 1.26.
 | [`llms`](llms) | 1 | Chat-model interface and built-in OpenAI / Anthropic / Bedrock / Gemini models for the LangChain handlers |
 | [`examples`](examples) | — | Integration entry point |
 
+The nested module [googleadkagents](googleadkagents) (Google ADK handler) is not part of the
+1.3.0 release; do not `go get` it yet.
+
 LangChain publishes no official Go SDK. `langchainmessages` and `langchainagents` keep the
 LangChain handler contract (the `*` fallback for any provider) on the SDK's own `llms` package
 and state-graph runner, with no community port. `claudeagents` runs the
