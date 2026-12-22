@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.2.0...v1.3.0) (2026-12-22)
+
+
+### Features
+
+* **code-defined-prompts:** add aiserver.ResolvePrompt ([#122](https://github.com/launchdarkly/go-ai-sdk/issues/122)) ([74b94f3](https://github.com/launchdarkly/go-ai-sdk/commit/74b94f3e21d249875d4afd773bd5216e37713549))
+* **googleadkagents:** add the Google ADK agents handler (nested module, released separately; not part of 1.3.0) ([4e23166](https://github.com/launchdarkly/go-ai-sdk/commit/4e23166dabbe68e948705b347dbc47dcc3a09c94))
+
+
+### Bug Fixes
+
+* **bedrock:** alias hyphenated tool names for Amazon Nova ([#123](https://github.com/launchdarkly/go-ai-sdk/issues/123)) ([ba702c5](https://github.com/launchdarkly/go-ai-sdk/commit/ba702c5cf22aa9f7199b6918b6f06fa87e046834))
+
 ## [1.2.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.1.0...v1.2.0) (2026-12-17)
 
 
