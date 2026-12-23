@@ -40,16 +40,14 @@ and span helpers), so it needs a root release that contains them.
 
 ## Release steps
 
-This module is not released yet and is not part of the release-please setup. It is released in a
-follow-up after the root release, which adds it to release-please.
-Consumers' `go.mod` files ignore `replace` directives from dependencies, so before
-tagging a `googleadkagents/vX.Y.Z` release:
+Release-please manages the `googleadkagents/vX.Y.Z` tag prefix, after the root release.
+Consumers' `go.mod` files ignore `replace` directives from dependencies, so this module's
+`go.mod` must never carry one: it requires a published root module tag that contains the
+code this package uses (not a pseudo-version). When the package starts using newer root code:
 
-1. Remove the `replace github.com/launchdarkly/go-ai-sdk => ..` directive
-   from `googleadkagents/go.mod`.
-2. Pin the `require github.com/launchdarkly/go-ai-sdk` line to a published
-   root module tag that contains the code this package uses, not a pseudo-version.
-3. Run `go mod tidy` inside `googleadkagents/` to update `go.sum`.
+1. Bump the `require github.com/launchdarkly/go-ai-sdk` line to the released root tag.
+2. Run `go mod tidy` inside `googleadkagents/` to update `go.sum`.
+3. For local work against unreleased root code, use a `go.work` workspace, not a `replace`.
 
 ## Behaviour notes
 

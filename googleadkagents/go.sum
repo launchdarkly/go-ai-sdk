@@ -73,6 +73,8 @@ github.com/launchdarkly/ccache v1.1.0 h1:voD1M+ZJXR3MREOKtBwgTF9hYHl1jg+vFKS/+VA
 github.com/launchdarkly/ccache v1.1.0/go.mod h1:TlxzrlnzvYeXiLHmesMuvoZetu4Z97cV1SsdqqBJi1Q=
 github.com/launchdarkly/eventsource v1.14.2 h1:hAMqF1JCKwYH5hvtj2002Z2pgKalgCI+BCfurX5B4ZA=
 github.com/launchdarkly/eventsource v1.14.2/go.mod h1:dU+rZxkPOlGPsyJPpiDqiepAcFwIITDUClY9+A6RrMw=
+github.com/launchdarkly/go-ai-sdk v1.3.0 h1:Y1AaHXYeSwNXAeDm2ZD6LutIV/MUqNLupGdXoJkqNW0=
+github.com/launchdarkly/go-ai-sdk v1.3.0/go.mod h1:rPTQWQOR/k//YL/hfYmsih3bezeEYdcWu72RXPGNSS4=
 github.com/launchdarkly/go-jsonstream/v3 v3.1.2 h1:Od0QEKHesbKnD3GgAt+LkZzhcUiSP+yhrclrhsoox6w=
 github.com/launchdarkly/go-jsonstream/v3 v3.1.2/go.mod h1:ZBjhKq8mhArCtqotGRGnteY6eXpNm1GaOdUSZHh+ZjM=
 github.com/launchdarkly/go-sdk-common/v3 v3.6.0 h1:DxDfcNcRMxN2E8X7aWfOLcVvHgD2iUgFRYCcZtVcK3w=
