@@ -1552,3 +1552,87 @@ func TestResolvePromptMalformedPromptFieldsAreInvalid(t *testing.T) {
 		})
 	}
 }
+
+// Every event of a ResolvedPrompt.Track run names the path that produced it,
+// so it can be told apart from a Config run's.
+func TestResolvedPromptTrackMarksResolveSource(t *testing.T) {
+	sources := func(events []trackCall) map[any]bool {
+		out := map[any]bool{}
+		for _, e := range events {
+			out[e.Data["resolveSource"]] = true
+		}
+		return out
+	}
+	t.Run("a linked run is linked", func(t *testing.T) {
+		d := withResolveFake(t, map[string]any{"cfg": linkedVariation(nil)})
+		rp, _ := ResolvePrompt(bg, codeArgs())
+		if rp.Source != ResolvedSourceLinked {
+			t.Fatalf("source %q", rp.Source)
+		}
+		_, _ = rp.Track(bg, "hi", okCall(anthropicResponse()))
+		events := aiEvents(d.fakeLD)
+		if got := sources(events); len(events) == 0 || len(got) != 1 || !got["linked"] {
+			t.Errorf("resolveSource on the run's events: %v", got)
+		}
+	})
+	t.Run("another variation is variation", func(t *testing.T) {
+		d := withResolveFake(t, map[string]any{"cfg": otherVariation(nil)})
+		rp, _ := ResolvePrompt(bg, codeArgs())
+		if rp.Source != ResolvedSourceVariation {
+			t.Fatalf("source %q", rp.Source)
+		}
+		_, _ = rp.Track(bg, "hi", okCall(anthropicResponse()))
+		events := aiEvents(d.fakeLD)
+		if got := sources(events); len(events) == 0 || len(got) != 1 || !got["variation"] {
+			t.Errorf("resolveSource on the run's events: %v", got)
+		}
+	})
+	t.Run("a judge score of the run carries it", func(t *testing.T) {
+		d := withResolveFake(t, judgedVariations())
+		release := make(chan struct{})
+		close(release)
+		var mu sync.Mutex
+		var seen []HandlerRequest
+		args := codeArgs()
+		args.Handlers = []*ProviderHandler{judgeStub(release, &seen, &mu)}
+		rp, _ := ResolvePrompt(bg, args)
+		_, _ = rp.Track(bg, "q", okCall(anthropicResponse()))
+		backgroundRunning.Wait()
+		scores := scoreEvents(d.fakeLD)
+		if len(scores) != 1 || scores[0].Data["resolveSource"] != "linked" {
+			t.Errorf("scores %v", scores)
+		}
+	})
+	t.Run("a shadow's events do not carry it", func(t *testing.T) {
+		d := withResolveFake(t, map[string]any{"cfg": shadowedLinked()})
+		b := &shadowStub{out: "shadow"}
+		args := codeArgs()
+		args.Handlers = []*ProviderHandler{b.handler("Anthropic")}
+		rp, _ := ResolvePrompt(bg, args)
+		_, _ = rp.Track(bg, "q", okCall("served"))
+		backgroundRunning.Wait()
+		shadow := d.events("$ld:ai-shadow:generation:success")
+		if len(shadow) != 1 {
+			t.Fatalf("shadow events %v", shadow)
+		}
+		if _, ok := shadow[0].Data["resolveSource"]; ok {
+			t.Errorf("shadow event carries resolveSource: %v", shadow[0].Data)
+		}
+	})
+	t.Run("a Config run does not carry it", func(t *testing.T) {
+		f := withFake(t, map[string]any{"cfg": enabledConfig("Anthropic", "completion", nil)})
+		h := stubHandler("Anthropic", ModeMessages, "hi", nil, nil)
+		if _, err := Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{h}}).Invoke(bg, "q", userCtx); err != nil {
+			t.Fatal(err)
+		}
+		events := aiEvents(f)
+		if len(events) == 0 {
+			t.Fatal("no events")
+		}
+		for _, e := range events {
+			if _, ok := e.Data["resolveSource"]; ok {
+				t.Errorf("%s carries resolveSource: %v", e.Event, e.Data)
+			}
+		}
+	})
+}

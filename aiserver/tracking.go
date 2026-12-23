@@ -93,8 +93,11 @@ type execArgs struct {
 	tools     map[string]ToolHandler
 	variables map[string]any
 	graphKey  string
-	history   []Message
-	run       bridge.RunOptions
+	// resolveSource marks a ResolvedPrompt.Track run's events; "" on every
+	// other run.
+	resolveSource ResolvedSource
+	history       []Message
+	run           bridge.RunOptions
 	// failureRules marks a Config Invoke or Stream, or a graph node. Its failed
 	// or cancelled call sends the tokens spent before it failed, and a
 	// stream whose consumer stops reading is tracked as a failure. Judges
@@ -140,6 +143,7 @@ func newTrackData(configKey string, cfg AiConfig, meta VariationMeta, graphKey s
 // as native) and then by the tool-call tracking wrapper.
 func (a execArgs) prepare() (TrackData, HandlerRequest, *trajectory.Recorder) {
 	td := newTrackData(a.configKey, a.config, a.meta, a.graphKey)
+	td.ResolveSource = a.resolveSource
 	if a.run.RunID != "" {
 		td.RunID = a.run.RunID
 	}

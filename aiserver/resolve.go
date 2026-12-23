@@ -591,7 +591,8 @@ func (r *promptRun) track(ctx context.Context, p *ResolvedPrompt, input string, 
 	res, err := executeAndTrack(ctx, execArgs{
 		configKey: r.args.Key, config: cfg, meta: meta, value: r.value, userCtx: r.args.Context, handler: h,
 		userInput: input, variables: r.args.Variables, run: bridge.RunOptions{SpanAttributes: spanAttrs},
-		failureRules: true, // a Track call follows the Config rules for failures and cancellation
+		resolveSource: p.Source,
+		failureRules:  true, // a Track call follows the Config rules for failures and cancellation
 	})
 	if err != nil {
 		return resp, callErr
