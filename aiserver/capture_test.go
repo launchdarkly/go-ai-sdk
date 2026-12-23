@@ -413,6 +413,47 @@ func TestCopiedHandlerKeepsTheCopysSetting(t *testing.T) {
 	}
 }
 
+// A WithProviders copy owns its capture setting on a direct call: its own
+// CaptureOff applies, and a later change to the original does not leak in.
+func TestWithProvidersCopyOwnsItsCaptureSetting(t *testing.T) {
+	freshOptions(t)
+	var got bool
+	probe := func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		got = telemetry.Enabled(ctx)
+		return HandlerResult{Output: "ok"}, nil
+	}
+	stream := func(ctx context.Context, _ HandlerRequest) iter.Seq2[HandlerStreamEvent, error] {
+		got = telemetry.Enabled(ctx)
+		return func(func(HandlerStreamEvent, error) bool) {}
+	}
+	orig := createHandler(ProvidesFor{kitbase.WildcardProvider, ModeMessages}, probe, stream, CaptureDefault)
+	cp, err := orig.WithProviders("P")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.CaptureContent = CaptureOff
+	got = true
+	if _, err := cp.Invoke(bg, HandlerRequest{}); err != nil || got {
+		t.Fatalf("copy set to CaptureOff must not capture on a direct call: got=%v err=%v", got, err)
+	}
+	got = true
+	for range cp.Stream(bg, HandlerRequest{}) {
+	}
+	if got {
+		t.Fatal("copy set to CaptureOff must not capture on a direct Stream call")
+	}
+	cp.CaptureContent = CaptureOn
+	orig.CaptureContent = CaptureOff
+	got = false
+	if _, err := cp.Invoke(bg, HandlerRequest{}); err != nil || !got {
+		t.Fatalf("copy must not follow the original's later CaptureOff: got=%v err=%v", got, err)
+	}
+	got = true
+	if _, err := orig.Invoke(bg, HandlerRequest{}); err != nil || got {
+		t.Fatalf("original keeps its own setting: got=%v err=%v", got, err)
+	}
+}
+
 // The core's binding is consumed by the routed handler's wrapper only: a
 // handler that handler calls (directly or from a tool) binds its own setting.
 func TestCoreBindingIsConsumedOnce(t *testing.T) {
@@ -476,5 +517,64 @@ func TestConfigureRejectsUnknownValues(t *testing.T) {
 	}
 	if !telemetry.Enabled(bg) {
 		t.Fatal("a rejected Configure must leave the default unchanged")
+	}
+}
+
+// A copy of a WithProviders copy owns its setting too: the outermost copy's
+// CaptureContent applies on a direct call and through Config, whatever the
+// intermediate copy holds.
+func TestChainedWithProvidersCopyOwnsItsCaptureSetting(t *testing.T) {
+	freshOptions(t)
+	withFake(t, map[string]any{"cfg": enabledConfig("Q", "", nil)})
+	var got bool
+	probe := func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		got = telemetry.Enabled(ctx)
+		return HandlerResult{Output: "ok"}, nil
+	}
+	orig := createHandler(ProvidesFor{kitbase.WildcardProvider, ModeMessages}, probe, nil, CaptureDefault)
+	h2, err := orig.WithProviders("P")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3, err := h2.WithProviders("Q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3.CaptureContent = CaptureOff
+	got = true
+	if _, err := h3.Invoke(bg, HandlerRequest{}); err != nil || got {
+		t.Fatalf("chained copy set to CaptureOff must not capture on a direct call: got=%v err=%v", got, err)
+	}
+	got = true
+	if _, err := Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{h3}}).Invoke(bg, "q", userCtx); err != nil || got {
+		t.Fatalf("chained copy set to CaptureOff must not capture through Config: got=%v err=%v", got, err)
+	}
+	// The other direction: an outer On over an intermediate Off.
+	h2.CaptureContent = CaptureOff
+	h3.CaptureContent = CaptureOn
+	got = false
+	if _, err := h3.Invoke(bg, HandlerRequest{}); err != nil || !got {
+		t.Fatalf("chained copy set to CaptureOn must capture despite the intermediate copy: got=%v err=%v", got, err)
+	}
+}
+
+// A struct copy of a scoped handler, routed through Config, runs with the
+// copy's setting, as a copy of an unscoped handler does.
+func TestCopiedScopedHandlerKeepsTheCopysSetting(t *testing.T) {
+	freshOptions(t)
+	withFake(t, map[string]any{"cfg": enabledConfig("P", "", nil)})
+	var got = true
+	orig := createHandler(ProvidesFor{kitbase.WildcardProvider, ModeMessages}, func(ctx context.Context, _ HandlerRequest) (HandlerResult, error) {
+		got = telemetry.Enabled(ctx)
+		return HandlerResult{Output: "ok"}, nil
+	}, nil, CaptureDefault)
+	cp, err := orig.WithProviders("P")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := *cp
+	d.CaptureContent = CaptureOff
+	if _, err := Config(ConfigArgs{Key: "cfg", Handlers: []*ProviderHandler{&d}}).Invoke(bg, "q", userCtx); err != nil || got {
+		t.Fatalf("the struct copy's CaptureOff must apply through Config: got=%v err=%v", got, err)
 	}
 }

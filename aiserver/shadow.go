@@ -656,7 +656,7 @@ func withDeadline(h *ProviderHandler, timeout time.Duration) *ProviderHandler {
 			}
 		}
 	}
-	return &ProviderHandler{ProvidesFor: h.ProvidesFor, CaptureContent: h.CaptureContent, Invoke: invoke}
+	return &ProviderHandler{ProvidesFor: h.ProvidesFor, Providers: h.Providers, CaptureContent: h.CaptureContent, Invoke: invoke}
 }
 
 func trackDataMap(td TrackData) map[string]any {

@@ -15,6 +15,7 @@ handler packages they use.
 | `errors.go` | Exported sentinel errors for `errors.Is` |
 | `utils.go` | `ParseTemplate`, `kitParseUsage`, `kitNormalizeMode` |
 | `registry.go` | `Registry`, `Compose`, handler/tool resolution |
+| `providers.go` | `WithProviders`, handler identity (`ProvidesFor` plus a wildcard's provider set), wildcard ranking |
 | `lifecycle.go` | `InitClient` / `InitWithClient` / `GetClient` / `Shutdown`, OTel setup, sdk-info and helper-usage events |
 | `config.go` | `Config().Invoke/Stream`, handler selection, `InspectConfig`, variation reading |
 | `tracking.go` | Tracked execution, `$ld:ai:*` events, tool-call tracking wrapper, trajectory capture, the call scope that carries a failed call's spent usage |
@@ -58,7 +59,7 @@ TraverseVisitor
 Configure, SDKOptions, ContentCapture, CaptureDefault, CaptureOn, CaptureOff
 // errors
 ErrNotInitialized, ErrConfigNotFound, ErrConfigDisabled, ErrNoHandler, ErrGraphDisabled,
-ErrConfigureLocked
+ErrConfigureLocked, ErrInvalidProviders
 // call options and events
 CallOption, CallOptions, NewCallOptions, WithVariables, WithHistory, EventType,
 EventChunk, EventDone, EventNodeStart, EventNodeDone, EventHandoff
@@ -100,7 +101,10 @@ ConversationIDSpanProcessor, Track, PackageName, PackageVersion
    `bridge.ConfigWithOptions` calls its `RunOptions.Variation` instead of
    `JSONVariation`, and its tracked runs use the options' run id, extra track
    data and span attributes.
-3. Select the handler: exact `[provider, mode]`, then `["*", mode]`, else error.
+3. Select the handler (`kitSelectHandler`, `providers.go`): exact `[provider, mode]`, then the `["*", mode]`
+   handler that accepts the provider (the shortest `Providers` list naming it, ties to the earlier
+   handler, then an unscoped wildcard), else `ErrNoHandler`. Graph nodes, judges and the evaluations
+   pool use the same order; a judge no handler covers is skipped with a warning.
    `RunOptions.WrapHandler` wraps only this handler, in `Invoke` and `Stream`,
    and panics if it is not `func(*ProviderHandler) *ProviderHandler`; judges
    get the unwrapped handler and the full handler list.
@@ -235,8 +239,10 @@ written on spans only when capture is enabled for the call's `ctx`
   path (`executeAndTrack`, `executeAndStream`, evaluations) binds the value of
   the handler it routed to, marked pending; the `CreateHandler` wrapper
   consumes that mark and keeps the core's binding, so a copied handler with a
-  different `CaptureContent` is honoured. A direct `Invoke`/`Stream` call (no
-  mark) binds the handler's own setting. The `$ld:ai:tool_call` tool wrapper
+  different `CaptureContent` is honoured. A direct `Invoke`/`Stream` call
+  binds the handler's own setting; on a `WithProviders` copy the copy's
+  wrapper binds it (pending) unless a mark is already there, so the outermost
+  copy, or the handler the core routed to, wins. The `$ld:ai:tool_call` tool wrapper
   clears an unconsumed mark, so a handler called from a tool binds its own.
   A nested `CaptureDefault` handler follows the process default, not the
   enclosing handler's explicit value.

@@ -68,6 +68,12 @@ func bindCall(ctx context.Context, c ContentCapture) context.Context {
 	return telemetry.BindCall(ctx, uint8(c))
 }
 
+// bindCallIfUnmarked is bindCall unless a pending binding is already on ctx:
+// the outermost caller (the core, or an outer WithProviders copy) wins.
+func bindCallIfUnmarked(ctx context.Context, c ContentCapture) context.Context {
+	return telemetry.BindCallIfUnmarked(ctx, uint8(c))
+}
+
 // bindInvocation wraps a handler's functions so a direct call (not through
 // Config or a judge) still starts an invocation with the handler's setting.
 // It reads h.CaptureContent at call time, so a later change to the field is
