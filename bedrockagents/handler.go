@@ -25,7 +25,7 @@ const (
 	// $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/bedrockagents"
 	// PackageVersion is this package's release version.
-	PackageVersion = "1.3.0" // x-release-please-version
+	PackageVersion = "1.3.1" // x-release-please-version
 	// SpanName is the root span name and root gen_ai.operation.name.
 	SpanName = bedrockwire.SpanName
 	// GenAISystem is the gen_ai.system and gen_ai.provider.name value.
