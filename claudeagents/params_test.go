@@ -26,8 +26,8 @@ func TestQueryOptionForwarding(t *testing.T) {
 			map[string]any{"thinking": map[string]any{"type": "disabled"}}},
 		{"effort", map[string]any{"effort": "low"},
 			map[string]any{"output_config": map[string]any{"effort": "low"}}},
-		{"outputFormat to structured outputs", map[string]any{"effort": "high", "output_format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}, "extra": 1}},
-			map[string]any{"output_config": map[string]any{"effort": "high", "format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}}}},
+		{"outputFormat not forwarded", map[string]any{"effort": "high", "output_format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}},
+			map[string]any{"output_config": map[string]any{"effort": "high"}, "output_format": nil}},
 		{"unlisted keys dropped", map[string]any{"maxBudgetUsd": float64(1), "cwd": "/", "temperature": float64(0.5), "outputFormat": map[string]any{"type": "json_schema"}},
 			map[string]any{"cwd": nil, "temperature": nil, "maxBudgetUsd": nil, "max_budget_usd": nil, "output_config": nil, "outputFormat": nil}},
 	}

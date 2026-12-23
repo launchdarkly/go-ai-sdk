@@ -206,7 +206,7 @@ system prompt as a JSON-schema instruction on the blocking path only.
 
 `config.model.parameters` keys the JavaScript handler forwards to the Agent SDK (camelCase or
 snake_case) map onto the Messages API: `maxTurns` → step bound; `thinking` / `maxThinkingTokens`
-→ `thinking`; `effort` → `output_config.effort`; `outputFormat` (`{type: "json_schema", schema}`)
-→ `output_config.format` (structured outputs, both paths); `betas` → `anthropic-beta` header;
+→ `thinking`; `effort` → `output_config.effort`; `betas` → `anthropic-beta` header;
 `fallbackModel` → retried once on a 5xx before any output, then used for the rest of the run.
-`maxBudgetUsd` is not supported.
+`maxBudgetUsd` is not supported, and neither is a `model.parameters` `outputFormat`: structured
+output comes from `config.outputFormat` alone.
