@@ -23,6 +23,20 @@
         "googleadkagents"
       ],
       "initial-version": "0.1.0"
+    },
+    "googleadkagents": {
+      "release-type": "go",
+      "versioning": "default",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": false,
+      "include-component-in-tag": true,
+      "include-v-in-tag": true,
+      "component": "googleadkagents",
+      "tag-separator": "/",
+      "extra-files": [
+        "handler.go"
+      ],
+      "initial-version": "0.0.1"
     }
   },
   "changelog-sections": [

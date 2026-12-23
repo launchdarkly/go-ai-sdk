@@ -5,7 +5,7 @@ go 1.26.12
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
-	github.com/launchdarkly/go-ai-sdk v0.0.0
+	github.com/launchdarkly/go-ai-sdk v1.3.0
 	github.com/launchdarkly/go-sdk-common/v3 v3.6.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
@@ -63,5 +63,3 @@ require (
 	rsc.io/omap v1.2.0 // indirect
 	rsc.io/ordered v1.1.1 // indirect
 )
-
-replace github.com/launchdarkly/go-ai-sdk => ../

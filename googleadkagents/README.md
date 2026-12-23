@@ -8,9 +8,6 @@ agent loop; the handler adds no second tool loop.
 
 ## Install
 
-> **Not released yet.** This module has no published version. It comes in a follow-up release
-> after the root module release, so `go get` does not work yet (see Release order below).
-
 ```sh
 go get github.com/launchdarkly/go-ai-sdk/googleadkagents
 ```
@@ -20,16 +17,13 @@ go get github.com/launchdarkly/go-ai-sdk/googleadkagents
 The root module does not import this package, so applications that use other handlers do not pull in ADK.
 
 **Release order.** This package ships after the root module release that contains the root-module
-code it relies on. Until that release is out, `go get` cannot resolve the package: its `go.mod`
-pins the root module with a placeholder version and a `replace` directive that points at the
-parent directory, and Go ignores `replace` directives in dependencies. Until then, use it from a
-local checkout or a `go.work` workspace.
+code it relies on, and its `go.mod` requires that released root version (no `replace` directive).
 
 Requirements:
 
 - Go 1.26.12 or later (the module's `go` directive).
 - `google.golang.org/adk/v2` v2.10.0 and `google.golang.org/genai` v1.79.1, installed with the module.
-- The LaunchDarkly core package, `github.com/launchdarkly/go-ai-sdk/aiserver`, at the release this package was tagged with (see Release order above).
+- The LaunchDarkly core package, `github.com/launchdarkly/go-ai-sdk/aiserver`, at the version in this module's `go.mod`.
 
 ## providesFor
 
