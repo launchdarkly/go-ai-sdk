@@ -263,7 +263,7 @@ func TestHandlerRunSpanTree(t *testing.T) {
 // inJudge runs fn under a judge scope, as a judge's handler runs, and ends
 // the root the scope holds once fn returns.
 func inJudge(fn func(ctx context.Context)) {
-	_ = withJudgeEvaluation(bg, "j", TrackData{}, func(ctx context.Context, _ func(float64, string)) error {
+	_ = withJudgeEvaluation(bg, "j", TrackData{}, func(ctx context.Context, _ func(string, float64, string)) error {
 		fn(ctx)
 		return nil
 	})

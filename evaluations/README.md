@@ -45,6 +45,8 @@ handler call. Model, provider, usage, status, tool names and scores are written 
 On the generation event, `usage` carries `inputTokens` (cache-inclusive), `outputTokens` and, when
 the handler reports cache tokens, `cacheReadInputTokens` and `cacheCreationInputTokens`.
 
+The `evaluate` span and its `gen_ai.evaluation.result` event carry `launchdarkly.evaluation.score.min` = 0 and `launchdarkly.evaluation.score.max` = 1.
+
 ## Example
 
 ```go
@@ -80,11 +82,17 @@ if !res.Passed { os.Exit(1) }
 | `Handler` / `Handlers` | Exactly one. Each config (generation and every judge) picks its handler by provider and mode; an exact provider beats `*`; there is no mode fallback. |
 | `Generation` / `AIConfig` | Exactly one. `AIConfig: &AIConfigRef{Key, Variation}` reads the latest variation version; `Overrides` replace single fields. |
 | `Tools` | One list of `EvalTool`. Define a tool in code with a literal (`EvalTool{Key, Implementation, Schema, Description}`; `Schema` is required, `{}` is valid). Use a library tool with `evals.Tools().Get(ctx, key, impl)`, which reads it and pins its version before `Run`; `Run` itself issues no tool request. Every key is non-blank and lowercase, may appear once, and must differ from every other under Unicode case folding (`straße` and `strasse` collide). A library tool must come from this module's project, and its `Key`, `Schema` and `Description` must stay as `Get` returned them (an edited copy fails `Run`; define an inline tool instead). With `AIConfig`, nil `Tools` fails when the variation lists tools, and `[]EvalTool{}` runs with no tools. |
-| `Criteria` | `*Judge` (`NewJudge`) and `*Scorer` (`NewScorer`). With `AIConfig`, nil uses the variation's judges and `[]Criterion{}` runs none. |
+| `Criteria` | `*Judge` (`NewJudge`) and `*Scorer` (`NewScorer`). With `AIConfig`, nil uses the variation's judges and `[]Criterion{}` runs none. A judge config's own `outputFormat` is dropped, with one warning per judge per run; the verdict is always `{score, reasoning}`. |
 | `Concurrency` | In-flight handler, judge and scorer calls (default 10). |
 | `PollInterval` / `PollTimeout` | Summary polling (default 2s / 3m; 0 means the default). Large datasets need a longer timeout. |
 | `PollIntervalExact` / `PollTimeoutExact` | Optional `*time.Duration` overrides used as given, so `new(time.Duration(0))` is a real zero (no wait between polls; one poll before the deadline). When set, they replace `PollInterval` / `PollTimeout`. A negative value in any of the four fields is rejected, even when the other field of the pair is set. |
 | `GitHub` | Optional `*GitHubOptions{Repository, CommitSHA, PullRequestNumber, Disable}` linking the run to the GitHub repository, commit and pull request it came from. In GitHub Actions these are detected from `GITHUB_REPOSITORY`, `GITHUB_SHA`, and `GITHUB_REF` (`refs/pull/<n>/merge`) or `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`; a field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. A run with any of them is recorded with source `github`. `Disable: true` turns detection off and records an ordinary API run. `Repository` is `owner/name` (at most 200 characters), `CommitSHA` a lowercase hex SHA of 7 to 64 characters, and `PullRequestNumber` from 1 to 2147483647, checked before any network I/O; a detected value outside those rules is dropped, so detection never fails a run. |
+
+A TypeSafe judge (a config with `classifiers`) returns several labels from one call; its criterion
+event is one score, the first label's, with that label's key as the reason. A malformed TypeSafe
+payload makes the criterion `ERROR` with a message naming the missing field.
+
+A judge or scorer score that is not a finite number from 0 to 1 is an `invalid_score` error, and its message names the value as JSON (`null`, `"high"`, `NaN`, `Infinity`). A `{score, reasoning}` verdict whose `reasoning` is empty (`""`, `[]` or `{}`) uses `reason` instead; with neither, the result is an `invalid_judge_output` error.
 
 The SDK never computes a verdict: it reports scores, and LaunchDarkly rules on them against the
 thresholds pinned on the evaluation. Once the run's rows are all accounted for and the summary
