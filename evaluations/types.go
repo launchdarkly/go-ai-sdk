@@ -399,7 +399,8 @@ type RunOptions struct {
 	// Criteria are judges and scorers. nil with AIConfig uses the
 	// variation's judges; a non-nil empty slice runs generation only.
 	Criteria []Criterion
-	// Concurrency bounds in-flight handler, judge and scorer calls. 0 means 10.
+	// Concurrency bounds in-flight handler calls, and separately in-flight
+	// judge and scorer calls. 0 means 10.
 	Concurrency int
 	// PollInterval and PollTimeout govern summary polling. 0 means the
 	// default (2s and 3m).

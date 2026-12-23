@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -282,6 +283,7 @@ type emitter struct {
 	client  aiserver.LDClient
 	ctx     ldcontext.Context
 	bound   int
+	mu      sync.Mutex
 	pending int
 	logger  *slog.Logger
 	// identity is the run identity set shared by every event.
@@ -337,10 +339,9 @@ func (e *emitter) track(name string, rowIndex int, build func() (map[string]any,
 			e.logger.Error("failed to emit evaluation event", "event", name, "rowIndex", rowIndex, "panic", r)
 		}
 	}()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.pending++
-	if e.pending >= e.bound {
-		defer e.flush()
-	}
 	p, err := build()
 	if err == nil {
 		var b []byte
@@ -350,6 +351,9 @@ func (e *emitter) track(name string, rowIndex int, build func() (map[string]any,
 	}
 	if err != nil {
 		e.logger.Error("failed to emit evaluation event", "event", name, "rowIndex", rowIndex, "error", err)
+	}
+	if e.pending >= e.bound {
+		e.flushLocked()
 	}
 }
 
@@ -365,6 +369,12 @@ func isNil(v any) bool {
 }
 
 func (e *emitter) flush() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.flushLocked()
+}
+
+func (e *emitter) flushLocked() {
 	e.pending = 0
 	defer func() {
 		if r := recover(); r != nil {
