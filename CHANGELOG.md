@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.1](https://github.com/launchdarkly/go-ai-sdk/compare/v1.3.0...v1.3.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **googleadkagents:** depend on go-ai-sdk v1.3.0 and release the module ([#137](https://github.com/launchdarkly/go-ai-sdk/issues/137)) ([23df7bd](https://github.com/launchdarkly/go-ai-sdk/commit/23df7bd52e8879c2adb414e2912abc051043e015))
+
 ## [1.3.0](https://github.com/launchdarkly/go-ai-sdk/compare/v1.2.0...v1.3.0) (2026-12-22)
 
 

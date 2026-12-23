@@ -48,7 +48,7 @@ const (
 	// PackageName is this package's identity for $ld:ai:sdk:info and $ld:ai:sdk:usage.
 	PackageName = "github.com/launchdarkly/go-ai-sdk/googleadkagents"
 	// PackageVersion is this package's release version.
-	PackageVersion = "0.0.0" // x-release-please-version
+	PackageVersion = "0.0.1" // x-release-please-version
 	// SpanName is the root span name.
 	SpanName = "invoke_agent"
 	// GenAISystem is gen_ai.system on every span.
