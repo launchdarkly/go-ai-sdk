@@ -22,7 +22,8 @@
         ".github",
         "googleadkagents"
       ],
-      "initial-version": "0.1.0"
+      "initial-version": "0.1.0",
+      "release-as": "1.4.0"
     },
     "googleadkagents": {
       "release-type": "go",
@@ -36,7 +37,8 @@
       "extra-files": [
         "handler.go"
       ],
-      "initial-version": "0.0.1"
+      "initial-version": "0.0.1",
+      "release-as": "0.1.0"
     }
   },
   "changelog-sections": [
