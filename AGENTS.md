@@ -18,6 +18,7 @@ Tier 1  claudemessages openaimessages bedrockmessages langchainmessages
         claudeagents   openaiagents   bedrockagents
         googleadkagents (nested module, own go.mod with google.golang.org/adk/v2; released separately, tagged googleadkagents/vX.Y.Z)
         internal/{anthropicwire,openaiwire,bedrockwire}  provider wire helpers for each provider's messages/agents pair; bedrockwire is also used by llms and langchainwire
+        internal/agentloop  the agent run loop (turns, tools, handoffs, hooks) behind a Model interface; openaiagents supplies the Responses API model
         internal/procgroup  runs a child in its own process group, killed as a group on cancel (Unix; no-op elsewhere)
         internal/langchainwire  LangChain wire helper for langchainmessages/langchainagents; builds the built-in llms models (imports llms and internal/bedrockwire, plus the anthropic/openai option packages, bedrockruntime and genai for retries)
         skills         Agent Skills (core; imports aiserver and golang.org/x/sys, no provider SDK)
