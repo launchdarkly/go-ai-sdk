@@ -282,7 +282,7 @@ func (r *graphRun) runNode(ctx context.Context, sa *subAgent, input string, hist
 	ctx, spent := handlerkit.WithCallScope(ctx) // the node's spans label its failure; spent is what it cost
 	res, err := r.agent.run(ctx, aiserver.HandlerRequest{
 		Config: n.Config, UserInput: input, Variables: vars, History: history, ToolHandlers: tools,
-	}, sa.tools, true, nil)
+	}, sa.tools, nil, true, nil)
 	r.nodeEvent("$ld:ai:duration:total", td, float64(time.Since(start).Milliseconds()))
 	if err != nil {
 		r.nodeEvent("$ld:ai:generation:error", td, 1)

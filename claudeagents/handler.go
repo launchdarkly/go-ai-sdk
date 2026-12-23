@@ -176,12 +176,16 @@ type localTool struct {
 	name  string
 	param anthropic.ToolUnionParam
 	fn    aiserver.ToolFunc
+	// soft turns fn's errors into is_error results, as for the host
+	// built-ins, instead of failing the run.
+	soft bool
 }
 
 // toolset is everything offered to the model for one run.
 type toolset struct {
 	params  []anthropic.ToolUnionParam
 	local   map[string]aiserver.ToolFunc
+	soft    map[string]bool                 // local tools whose errors are is_error results
 	natives map[string]*aiserver.NativeTool // by server-tool name
 	host    map[string]*aiserver.NativeTool // by Claude Code tool name
 	ws      *workspace                      // set when host is non-empty
@@ -190,9 +194,10 @@ type toolset struct {
 // buildTools offers config tools that have a handler: a ToolFunc as a
 // custom tool, a NativeTool as its Anthropic server tool or as a
 // host-executed function tool under its Claude Code name. Extra tools (graph
-// sub-agents) are appended. The caller closes ts.ws.
+// sub-agents, the Skill tool) are appended; one whose name a config tool
+// already uses fails the run. The caller closes ts.ws.
 func buildTools(cfg aiserver.AiConfig, handlers map[string]aiserver.ToolHandler, extra []localTool, workDir string) (toolset, error) {
-	ts := toolset{local: map[string]aiserver.ToolFunc{}, natives: map[string]*aiserver.NativeTool{}, host: map[string]*aiserver.NativeTool{}}
+	ts := toolset{local: map[string]aiserver.ToolFunc{}, soft: map[string]bool{}, natives: map[string]*aiserver.NativeTool{}, host: map[string]*aiserver.NativeTool{}}
 	for _, key := range slices.Sorted(maps.Keys(cfg.Tools)) {
 		t := cfg.Tools[key]
 		switch h := handlers[key].(type) {
@@ -218,8 +223,12 @@ func buildTools(cfg aiserver.AiConfig, handlers map[string]aiserver.ToolHandler,
 		}
 	}
 	for _, x := range extra {
+		if ts.local[x.name] != nil || ts.host[x.name] != nil {
+			return toolset{}, fmt.Errorf("claudeagents: tool name %q is used by both a config tool and a handler tool", x.name)
+		}
 		ts.params = append(ts.params, x.param)
 		ts.local[x.name] = x.fn
+		ts.soft[x.name] = x.soft
 	}
 	for name := range ts.host {
 		if ts.local[name] != nil {
@@ -285,10 +294,14 @@ type runResult struct {
 	abandoned  bool
 }
 
+// toolPrep builds per-run tools once the run's root span is open. cleanup
+// runs when the run ends; it is unused when err is set.
+type toolPrep func() (tools []localTool, cleanup func(), err error)
+
 // run is the agent loop shared by both paths; onText is nil when blocking.
 // graphNode is true for a ToClaudeAgents node, which opens no root span: its
 // spans nest under the graph span, and its $ld:ai:graph:node event names it.
-func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []localTool, graphNode bool, onText func(string) bool) (runResult, error) {
+func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []localTool, prep toolPrep, graphNode bool, onText func(string) bool) (runResult, error) {
 	var res runResult
 	model := req.Config.Model.Name
 	p := handlerkit.ComposePrompt(req, aiserver.ModeAgent)
@@ -300,6 +313,16 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 	}, req, p)
 	defer r.EndOnPanic()
 	onText = r.Consumer(onText) // a panic in the consumer's loop body is the consumer stopping
+
+	if prep != nil { // after the root opens, so a failure here is an ERROR invoke_agent span
+		more, cleanup, perr := prep()
+		if perr != nil {
+			r.Fail(perr)
+			return res, perr
+		}
+		defer cleanup()
+		extra = append(extra, more...)
+	}
 
 	ts, err := buildTools(req.Config, req.ToolHandlers, extra, a.workDir)
 	if err != nil {
@@ -386,13 +409,18 @@ func (a *agent) run(ctx context.Context, req aiserver.HandlerRequest, extra []lo
 				var args map[string]any
 				_ = json.Unmarshal(b.Input, &args)
 				out, ferr := fn(trace.ContextWithSpan(r.Context(), span), args)
-				if ferr != nil {
+				if ferr != nil && !ts.soft[b.Name] {
 					r.Fail(ferr)
 					return res, ferr // tool errors propagate
 				}
-				r.ToolResult(span, out)
-				r.EndTool(span, nil)
-				results = append(results, anthropic.NewToolResultBlock(b.ID, aiserver.ToolResultString(out), false))
+				if ferr != nil {
+					out = ferr.Error()
+				}
+				if ferr == nil {
+					r.ToolResult(span, out) // a failed call's text goes to the model, not the span
+				}
+				r.EndTool(span, ferr)
+				results = append(results, anthropic.NewToolResultBlock(b.ID, aiserver.ToolResultString(out), ferr != nil))
 			}
 		}
 		switch {
@@ -441,7 +469,11 @@ func (a *agent) turn(ctx context.Context, params anthropic.MessageNewParams, req
 }
 
 func (a *agent) invoke(ctx context.Context, req aiserver.HandlerRequest) (aiserver.HandlerResult, error) {
-	res, err := a.run(ctx, req, nil, false, nil)
+	return a.invokeWith(ctx, req, nil)
+}
+
+func (a *agent) invokeWith(ctx context.Context, req aiserver.HandlerRequest, prep toolPrep) (aiserver.HandlerResult, error) {
+	res, err := a.run(ctx, req, nil, prep, false, nil)
 	if err != nil {
 		return aiserver.HandlerResult{}, err
 	}
@@ -449,17 +481,19 @@ func (a *agent) invoke(ctx context.Context, req aiserver.HandlerRequest) (aiserv
 }
 
 func (a *agent) stream(ctx context.Context, req aiserver.HandlerRequest) iter.Seq2[aiserver.HandlerStreamEvent, error] {
-	return func(yield func(aiserver.HandlerStreamEvent, error) bool) {
-		res, err := a.run(ctx, req, nil, false, func(t string) bool {
-			return yield(aiserver.HandlerStreamEvent{Type: aiserver.EventChunk, Text: t}, nil)
-		})
-		if res.abandoned {
-			return
-		}
-		if err != nil {
-			yield(aiserver.HandlerStreamEvent{}, err)
-			return
-		}
-		yield(aiserver.HandlerStreamEvent{Type: aiserver.EventDone, Output: &res.all, Usage: res.usage.Raw()}, nil)
+	return func(yield func(aiserver.HandlerStreamEvent, error) bool) { a.streamWith(ctx, req, nil, yield) }
+}
+
+func (a *agent) streamWith(ctx context.Context, req aiserver.HandlerRequest, prep toolPrep, yield func(aiserver.HandlerStreamEvent, error) bool) {
+	res, err := a.run(ctx, req, nil, prep, false, func(t string) bool {
+		return yield(aiserver.HandlerStreamEvent{Type: aiserver.EventChunk, Text: t}, nil)
+	})
+	if res.abandoned {
+		return
 	}
+	if err != nil {
+		yield(aiserver.HandlerStreamEvent{}, err)
+		return
+	}
+	yield(aiserver.HandlerStreamEvent{Type: aiserver.EventDone, Output: &res.all, Usage: res.usage.Raw()}, nil)
 }
